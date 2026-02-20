@@ -1,0 +1,28 @@
+# PlatformIO
+.pio/
+
+# Python virtual env
+.venv/
+venv/
+
+# VS Code
+.vscode/
+
+# Logs / serial captures
+*.log
+*.err
+monitor*.log
+monitor*.err
+
+# OS files
+Thumbs.db
+Desktop.ini
+
+# Temporary / backup
+*.tmp
+*.bak
+snapshots/
+
+# Secrets / local env files
+.env
+.env.*
