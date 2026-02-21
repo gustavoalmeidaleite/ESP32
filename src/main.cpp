@@ -1,16 +1,21 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <DNSServer.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <TFT_eSPI.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <WebServer.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <ctype.h>
 #include <time.h>
 
 TFT_eSPI tft;
 Preferences prefs;
+Preferences cfgPrefs;
+Preferences touchPrefs;
 
 // --- Hardware pins (touch is bit-banged XPT2046 on these boards) ---
 static const int PIN_TFT_BL = 21;
@@ -21,9 +26,57 @@ static const int PIN_TOUCH_MISO = 39;
 static const int PIN_TOUCH_MOSI = 32;
 static const int PIN_TOUCH_IRQ = 36;
 
-// --- Network ---
-static const char *WIFI_SSID = "VIVOFIBRA-WIFI6-C691";
-static const char *WIFI_PASS = "k3JFLsW9yWXbMNW";
+// --- App config (persisted in NVS/Preferences) ---
+static const uint32_t APP_CONFIG_VERSION = 1;
+
+struct AppConfig {
+  String wifiSsid;
+  String wifiPass;
+  String weatherCity;
+  float weatherLat;
+  float weatherLon;
+  String tzPosix;
+};
+
+static AppConfig gCfg;
+
+// --- Touch mapping (XPT2046 raw -> screen) ---
+static const uint32_t TOUCH_MAP_VERSION = 1;
+
+struct TouchMap {
+  bool valid;
+  float a;
+  float b;
+  float c;
+  float d;
+  float e;
+  float f;
+  uint16_t screenW;
+  uint16_t screenH;
+};
+
+static TouchMap gTouchMap = {
+    .valid = false,
+    .a = 0.0f,
+    .b = 0.0f,
+    .c = 0.0f,
+    .d = 0.0f,
+    .e = 0.0f,
+    .f = 0.0f,
+    .screenW = 0,
+    .screenH = 0,
+};
+
+// --- Config portal (SoftAP + captive portal) ---
+static WebServer gPortalServer(80);
+static DNSServer gPortalDns;
+static bool gPortalActive = false;
+static uint32_t gPortalStartMs = 0;
+static uint32_t gPendingRestartMs = 0;
+static String gPortalSsid = "";
+static String gPortalPass = "";
+static IPAddress gPortalIp = IPAddress(192, 168, 4, 1);
+static const uint32_t PORTAL_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5 min
 
 // --- Timing ---
 static const uint32_t FETCH_INTERVAL_MS = 10000;
@@ -56,10 +109,15 @@ enum ScreenMode {
   SCREEN_FINANCE = 1,
   SCREEN_CHART = 2,
   SCREEN_WEATHER = 3,
-  SCREEN_SINGREH = 4,
-  SCREEN_ASTRO = 5,
-  SCREEN_STATUS = 6,
-  SCREEN_RESERVATORIOS = 7
+  SCREEN_SETTINGS = 4,
+  SCREEN_TOUCHCAL = 5,
+  SCREEN_TOUCHTEST = 6,
+  SCREEN_SINGREH = 7,
+  SCREEN_ASTRO = 8,
+  SCREEN_STATUS = 9,
+  SCREEN_RESERVATORIOS = 10,
+  SCREEN_WIFI = 11,
+  SCREEN_WIFIPASS = 12
 };
 enum ChartAsset {
   CHART_BTC_USD = 0,
@@ -284,6 +342,9 @@ static bool touchTapCandidate = false;
 static bool touchActionLocked = false;
 static uint16_t touchStartX = 0;
 static uint16_t touchStartY = 0;
+static uint16_t touchLastX = 0;
+static uint16_t touchLastY = 0;
+static int touchLastZ = 0;
 static uint32_t touchStartMs = 0;
 static uint32_t lastTouchEventMs = 0;
 static ScreenMode touchStartScreen = SCREEN_MENU;
@@ -292,11 +353,16 @@ static ScreenMode touchStartScreen = SCREEN_MENU;
 static bool menuDrawn = false;
 static bool financeLayoutDrawn = false;
 static bool weatherLayoutDrawn = false;
+static bool settingsDrawn = false;
+static bool touchTestDrawn = false;
+static bool wifiDrawn = false;
+static bool wifiPassDrawn = false;
 static bool singrehLayoutDrawn = false;
 static bool astroLayoutDrawn = false;
 static bool statusLayoutDrawn = false;
 static bool reservLayoutDrawn = false;
 static uint32_t lastUiRenderMs = 0;
+static uint32_t lastTouchTestRenderMs = 0;
 static int lastHeaderWifiState = -1;
 static bool financeCacheValid = false;
 static String lastCardValue[CHART_COUNT];
@@ -346,11 +412,29 @@ static String lastReservLine[8];
 static String lastReservLine2[8];
 static String lastReservFooter = "";
 
+// Wi‑Fi UI state
+static bool gWifiWizardActive = false;
+static int16_t gWifiScanCount = -1;
+static uint32_t gWifiScanStartMs = 0;
+static int gWifiScanPage = 0;
+static int gWifiSelectedIndex = -1;
+static String gWifiSelectedSsid = "";
+static uint8_t gWifiSelectedEnc = 0;
+static String gWifiPassInput = "";
+static bool gWifiKbShift = false;
+static bool gWifiKbSymbols = false;
+static String gWifiUiMsg = "";
+static uint32_t gWifiUiMsgMs = 0;
+
 // touch calibration persisted
 static const ChartAsset CALIBRATION_ORDER[CHART_COUNT] = {
     CHART_BTC_USD, CHART_BTC_BRL, CHART_USD_BRL, CHART_IBOV,
     CHART_SP500, CHART_VIX, CHART_GOLD};
 static const int TOUCH_HIT_RADIUS_PX = 44;
+static const uint16_t TOUCH_Z_THRESHOLD = 120;   // menor -> mais sensível; maior -> exige mais pressão
+static const uint16_t TOUCH_RAW_SPREAD_MAX = 180;  // rejeita leituras instáveis (ruído)
+static const uint32_t TOUCH_MIN_PRESS_MS = 45;   // evita clique com amostra "torta" no primeiro contato
+static const uint32_t TOUCH_DEBOUNCE_MS = 140;
 static int calibrationIndex = 0;
 static int calTouchX[CHART_COUNT];
 static int calTouchY[CHART_COUNT];
@@ -377,10 +461,40 @@ static int menuCalSlotToCardIndex(int slot) {
 static bool httpGet(const String &url, String &payload, String &errOut);
 static bool httpGetPlain(const String &url, String &payload, String &errOut);
 static bool fetchWttrPayload(String &payload, String &errOut);
+static void cfgSetDefaults();
+static void cfgLoadFromNvs();
+static void cfgSaveToNvs();
+static void cfgClearWifi();
+static void startConfigPortal();
+static void stopConfigPortal();
+static void portalLoop();
+static bool touchMapLoadFromNvs();
+static void touchMapSaveToNvs();
+static void touchMapClear();
+static void touchCalibrateWizard(bool force);
+static bool touchReadRaw(uint16_t &rx, uint16_t &ry);
+static bool touchMapRawToScreen(uint16_t rx, uint16_t ry, uint16_t &x, uint16_t &y);
+static void drawTouchTestScreen();
+static void renderTouchTestDynamic();
+static void drawWifiScreen();
+static void drawWifiPassScreen();
+static void wifiLoop();
+static void handleWifiTouch(int x, int y);
+static void handleWifiPassTouch(int x, int y);
+static void startWifiScan(bool force);
+static void switchToWifiPass(int scanIndex);
+static void switchToWifi();
+static void wifiConnectSelected();
+static void switchToSettings();
 
 // -------- utils --------
 static bool pointInRect(int x, int y, const Rect &r) {
   return (x >= r.x && x <= (r.x + r.w) && y >= r.y && y <= (r.y + r.h));
+}
+
+static bool pointInRectPad(int x, int y, const Rect &r, int padPx) {
+  return (x >= (r.x - padPx) && x <= (r.x + r.w + padPx) && y >= (r.y - padPx) &&
+          y <= (r.y + r.h + padPx));
 }
 
 static const char *failureSourceName(FailureSource s) {
@@ -495,6 +609,306 @@ static String fmt2(float v) { return isnan(v) ? "--" : String(v, 2); }
 static String fmt1(float v) { return isnan(v) ? "--" : String(v, 1); }
 static String fmt4(float v) { return isnan(v) ? "--" : String(v, 4); }
 static String fmt0(float v) { return isnan(v) ? "--" : String(v, 0); }
+
+static void cfgSetDefaults() {
+  gCfg.wifiSsid = "";
+  gCfg.wifiPass = "";
+  gCfg.weatherCity = "Goiania";
+  gCfg.weatherLat = -16.6869f;
+  gCfg.weatherLon = -49.2648f;
+  gCfg.tzPosix = "BRT3";
+}
+
+static void cfgLoadFromNvs() {
+  cfgSetDefaults();
+
+  cfgPrefs.begin("appcfg", true);
+  bool eraseWifi = cfgPrefs.getBool("erasewifi", false);
+  uint32_t v = cfgPrefs.getUInt("v", 0);
+  if (v == APP_CONFIG_VERSION) {
+    gCfg.wifiSsid = cfgPrefs.getString("ssid", gCfg.wifiSsid);
+    gCfg.wifiPass = cfgPrefs.getString("pass", gCfg.wifiPass);
+    gCfg.weatherCity = cfgPrefs.getString("city", gCfg.weatherCity);
+    gCfg.weatherLat = cfgPrefs.getFloat("lat", gCfg.weatherLat);
+    gCfg.weatherLon = cfgPrefs.getFloat("lon", gCfg.weatherLon);
+    gCfg.tzPosix = cfgPrefs.getString("tz", gCfg.tzPosix);
+  }
+  cfgPrefs.end();
+
+  if (v != APP_CONFIG_VERSION) cfgSaveToNvs();  // grava defaults (e versiona)
+
+  if (eraseWifi) {
+    // Executa a limpeza do NVS padrão do WiFi fora do portal (evita derrubar o AP no meio do POST).
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(false, true);
+    cfgPrefs.begin("appcfg", false);
+    cfgPrefs.remove("erasewifi");
+    cfgPrefs.end();
+  }
+}
+
+static void cfgSaveToNvs() {
+  cfgPrefs.begin("appcfg", false);
+  cfgPrefs.putUInt("v", APP_CONFIG_VERSION);
+  cfgPrefs.putString("ssid", gCfg.wifiSsid);
+  cfgPrefs.putString("pass", gCfg.wifiPass);
+  cfgPrefs.putString("city", gCfg.weatherCity);
+  cfgPrefs.putFloat("lat", gCfg.weatherLat);
+  cfgPrefs.putFloat("lon", gCfg.weatherLon);
+  cfgPrefs.putString("tz", gCfg.tzPosix);
+  cfgPrefs.end();
+}
+
+static void cfgClearWifi() {
+  gCfg.wifiSsid = "";
+  gCfg.wifiPass = "";
+
+  cfgPrefs.begin("appcfg", false);
+  cfgPrefs.remove("ssid");
+  cfgPrefs.remove("pass");
+  cfgPrefs.putBool("erasewifi", true);
+  cfgPrefs.end();
+}
+
+static String htmlEscape(const String &s) {
+  String out;
+  out.reserve(s.length() + 16);
+  for (size_t i = 0; i < s.length(); ++i) {
+    char c = s[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+static bool parseFloatField(const String &in, float &out) {
+  String s = in;
+  s.trim();
+  if (!s.length()) return false;
+  s.replace(',', '.');
+  char *end = nullptr;
+  out = strtof(s.c_str(), &end);
+  return (end && end != s.c_str() && *end == '\0');
+}
+
+static String urlEncode(const String &s) {
+  static const char *hex = "0123456789ABCDEF";
+  String out;
+  out.reserve(s.length() * 3);
+  for (size_t i = 0; i < s.length(); ++i) {
+    uint8_t c = (uint8_t)s[i];
+    bool safe = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                 c == '-' || c == '_' || c == '.' || c == '~');
+    if (safe) {
+      out += (char)c;
+    } else if (c == ' ') {
+      out += "%20";
+    } else {
+      out += '%';
+      out += hex[(c >> 4) & 0x0F];
+      out += hex[c & 0x0F];
+    }
+  }
+  return out;
+}
+
+static String portalApSsid() {
+  uint64_t mac = ESP.getEfuseMac();
+  uint8_t b4 = (uint8_t)((mac >> 8) & 0xFF);
+  uint8_t b5 = (uint8_t)(mac & 0xFF);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "ESP32-Dash-%02X%02X", b4, b5);
+  return String(buf);
+}
+
+static String portalApPass() {
+  uint64_t mac = ESP.getEfuseMac();
+  uint32_t tail = (uint32_t)(mac & 0xFFFFFFFFULL);
+  char buf[16];
+  snprintf(buf, sizeof(buf), "CFG%08lX", (unsigned long)tail);
+  return String(buf);
+}
+
+static String portalPageHtml(const String &msg) {
+  String html;
+  html.reserve(1700);
+  html += "<!doctype html><html><head><meta charset='utf-8'>"
+          "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+          "<title>Config ESP32 Dashboard</title>"
+          "<style>"
+          "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:16px;"
+          "max-width:720px}"
+          "h1{font-size:20px;margin:0 0 12px}"
+          ".msg{padding:10px;border-radius:10px;background:#f2f4f7;margin:12px 0}"
+          "label{display:block;font-size:12px;margin:12px 0 6px;color:#444}"
+          "input{width:100%;padding:12px;border:1px solid #cfd6dd;border-radius:10px;font-size:14px}"
+          "button{margin-top:14px;padding:12px 14px;border:0;border-radius:10px;"
+          "background:#111;color:#fff;font-size:14px}"
+          ".row{display:flex;gap:12px}.row>div{flex:1}"
+          ".sub{font-size:12px;color:#666;margin-top:6px}"
+          "</style></head><body>";
+  html += "<h1>Config do Dashboard</h1>";
+  if (msg.length()) html += "<div class='msg'>" + htmlEscape(msg) + "</div>";
+  html += "<form method='POST' action='/save'>";
+  html += "<label>Wi‑Fi SSID</label>";
+  String ssidVal = gCfg.wifiSsid.length() ? gCfg.wifiSsid : WiFi.SSID();
+  html += "<input name='ssid' value='" + htmlEscape(ssidVal) + "' autocomplete='off'>";
+  html += "<label>Wi‑Fi senha</label>";
+  html += "<input type='password' name='pass' value='' autocomplete='new-password' placeholder='(deixe vazio para manter)'>";
+  html += "<div class='sub'>A senha não é exibida por segurança.</div>";
+
+  html += "<label>Cidade (wttr.in)</label>";
+  html += "<input name='city' value='" + htmlEscape(gCfg.weatherCity) + "' autocomplete='off'>";
+  html += "<div class='row'><div>";
+  html += "<label>Latitude (Open‑Meteo)</label>";
+  html += "<input name='lat' value='" + String(gCfg.weatherLat, 5) + "' autocomplete='off'>";
+  html += "</div><div>";
+  html += "<label>Longitude (Open‑Meteo)</label>";
+  html += "<input name='lon' value='" + String(gCfg.weatherLon, 5) + "' autocomplete='off'>";
+  html += "</div></div>";
+
+  html += "<label>TZ (POSIX, opcional)</label>";
+  html += "<input name='tz' value='" + htmlEscape(gCfg.tzPosix) + "' autocomplete='off'>";
+  html += "<button type='submit'>Salvar e reiniciar</button>";
+  html += "</form>";
+
+  html += "<form method='POST' action='/clearwifi'>";
+  html += "<button type='submit' style='background:#a00000'>Apagar Wi‑Fi</button>";
+  html += "</form>";
+
+  html += "</body></html>";
+  return html;
+}
+
+static void portalSendRoot(const String &msg = "") {
+  gPortalServer.send(200, "text/html; charset=utf-8", portalPageHtml(msg));
+}
+
+static void portalHandleSave() {
+  String ssid = gPortalServer.arg("ssid");
+  String pass = gPortalServer.arg("pass");
+  String city = gPortalServer.arg("city");
+  String latS = gPortalServer.arg("lat");
+  String lonS = gPortalServer.arg("lon");
+  String tz = gPortalServer.arg("tz");
+  ssid.trim();
+  city.trim();
+  latS.trim();
+  lonS.trim();
+  tz.trim();
+
+  String err = "";
+
+  float lat = gCfg.weatherLat;
+  float lon = gCfg.weatherLon;
+  bool latProvided = latS.length();
+  bool lonProvided = lonS.length();
+  if (latProvided && !parseFloatField(latS, lat)) err += "Latitude inválida. ";
+  if (lonProvided && !parseFloatField(lonS, lon)) err += "Longitude inválida. ";
+
+  if (err.length()) {
+    portalSendRoot(err);
+    return;
+  }
+
+  bool changed = false;
+  String oldSsid = gCfg.wifiSsid;
+  String oldPass = gCfg.wifiPass;
+  if (ssid.length()) {
+    if (ssid != oldSsid) {
+      gCfg.wifiSsid = ssid;
+      changed = true;
+      // Se mudou SSID e não veio senha nova, zera a senha.
+      if (!pass.length()) gCfg.wifiPass = "";
+    }
+    if (pass.length() && pass != oldPass) {
+      gCfg.wifiPass = pass;
+      changed = true;
+    }
+  }
+  if (city.length()) {
+    if (city != gCfg.weatherCity) changed = true;
+    gCfg.weatherCity = city;
+  }
+  if (latProvided && lat != gCfg.weatherLat) {
+    gCfg.weatherLat = lat;
+    changed = true;
+  }
+  if (lonProvided && lon != gCfg.weatherLon) {
+    gCfg.weatherLon = lon;
+    changed = true;
+  }
+  if (tz.length() && tz != gCfg.tzPosix) {
+    gCfg.tzPosix = tz;
+    changed = true;
+  }
+
+  if (changed) cfgSaveToNvs();
+  portalSendRoot("Config salva. Reiniciando...");
+  gPendingRestartMs = millis() + 1100;
+}
+
+static void portalHandleClearWifi() {
+  cfgClearWifi();
+  portalSendRoot("Wi‑Fi apagado. Reiniciando...");
+  gPendingRestartMs = millis() + 1100;
+}
+
+static void portalHandleCaptive() {
+  portalSendRoot();
+}
+
+static void startConfigPortal() {
+  if (gPortalActive) return;
+
+  WiFi.disconnect(false, false);
+  WiFi.mode(WIFI_AP);
+
+  gPortalSsid = portalApSsid();
+  gPortalPass = portalApPass();
+  WiFi.softAP(gPortalSsid.c_str(), gPortalPass.c_str());
+  gPortalIp = WiFi.softAPIP();
+
+  gPortalDns.start(53, "*", gPortalIp);
+
+  gPortalServer.on("/", HTTP_GET, portalHandleCaptive);
+  gPortalServer.on("/save", HTTP_POST, portalHandleSave);
+  gPortalServer.on("/clearwifi", HTTP_POST, portalHandleClearWifi);
+  // captive portal probes (Android/iOS/Windows)
+  gPortalServer.on("/generate_204", HTTP_GET, portalHandleCaptive);
+  gPortalServer.on("/hotspot-detect.html", HTTP_GET, portalHandleCaptive);
+  gPortalServer.on("/fwlink", HTTP_GET, portalHandleCaptive);
+  gPortalServer.onNotFound(portalHandleCaptive);
+
+  gPortalServer.begin();
+  gPortalActive = true;
+  gPortalStartMs = millis();
+  if (currentScreen == SCREEN_SETTINGS) settingsDrawn = false;
+}
+
+static void stopConfigPortal() {
+  if (!gPortalActive) return;
+  gPortalDns.stop();
+  gPortalServer.stop();
+  gPortalServer.close();
+  WiFi.softAPdisconnect(false);
+
+  gPortalActive = false;
+  gPortalSsid = "";
+  gPortalPass = "";
+  if (currentScreen == SCREEN_SETTINGS) settingsDrawn = false;
+}
+
+static void portalLoop() {
+  if (!gPortalActive) return;
+  gPortalDns.processNextRequest();
+  gPortalServer.handleClient();
+
+  if ((millis() - gPortalStartMs) > PORTAL_TIMEOUT_MS) stopConfigPortal();
+}
 
 static const char *assetShort(ChartAsset a) {
   switch (a) {
@@ -1001,12 +1415,23 @@ static bool findTouchedAssetByCalibration(int x, int y, ChartAsset &outAsset) {
 
 // -------- network --------
 static void connectWifi() {
+  if (gPortalActive) return;
+  if (gWifiWizardActive) return;
   if (WiFi.status() == WL_CONNECTED) return;
   static uint32_t lastTry = 0;
   uint32_t now = millis();
   if (now - lastTry < WIFI_RETRY_INTERVAL_MS) return;
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.setAutoReconnect(true);
+  if (gCfg.wifiSsid.length()) {
+    // Evita gravar SSID/senha no NVS default do WiFi (ficam só no appcfg).
+    WiFi.persistent(false);
+    WiFi.begin(gCfg.wifiSsid.c_str(), gCfg.wifiPass.c_str());
+  } else {
+    // Compatibilidade: tenta usar credenciais já salvas pelo WiFi (firmwares anteriores).
+    WiFi.persistent(true);
+    WiFi.begin();
+  }
   recordFailure(FAIL_WIFI, "reconectando");
   lastTry = now;
 }
@@ -1018,7 +1443,8 @@ static void ensureTimeSynced() {
   if (nowMs - gLastTimeSyncTryMs < TIME_SYNC_RETRY_MS) return;
   gLastTimeSyncTryMs = nowMs;
 
-  configTzTime("BRT3", "pool.ntp.org", "time.nist.gov");
+  const char *tz = gCfg.tzPosix.length() ? gCfg.tzPosix.c_str() : "UTC0";
+  configTzTime(tz, "pool.ntp.org", "time.nist.gov");
   struct tm ti;
   if (getLocalTime(&ti, 3000)) gTimeSynced = true;
 }
@@ -1097,10 +1523,17 @@ static bool httpGetPlain(const String &url, String &payload, String &errOut) {
 }
 
 static bool fetchWttrPayload(String &payload, String &errOut) {
-  String e1, e2, e3;
-  if (!httpGet("https://wttr.in/Goiania?format=j1", payload, e1)) {
-    if (!httpGet("https://wttr.in/Goi%C3%A2nia?format=j1", payload, e2)) {
-      if (!httpGetPlain("http://wttr.in/Goiania?format=j1", payload, e3)) {
+  String city = gCfg.weatherCity.length() ? gCfg.weatherCity : "Goiania";
+  String cityEnc = urlEncode(city);
+  String urlHttps = "https://wttr.in/" + cityEnc + "?format=j1";
+  String urlHttp = "http://wttr.in/" + cityEnc + "?format=j1";
+
+  String e1, e2;
+  if (!httpGet(urlHttps, payload, e1)) {
+    delay(120);
+    if (!httpGet(urlHttps, payload, e2)) {
+      String e3;
+      if (!httpGetPlain(urlHttp, payload, e3)) {
         errOut = "WTTR: " + e1 + " | " + e2 + " | " + e3;
         return false;
       }
@@ -1566,18 +1999,19 @@ static bool fetchIndices(float &outIbov, float &outSp500, float &outVix, float &
   return true;
 }
 
-static bool fetchWeatherGoiania(WeatherData &out, String &errOut) {
+static bool fetchWeatherOpenMeteo(WeatherData &out, String &errOut) {
   if (WiFi.status() != WL_CONNECTED) {
     errOut = "WEA: sem WiFi";
     return false;
   }
   String payload;
   String urlHttps =
-      "https://api.open-meteo.com/v1/forecast?latitude=-16.6869&longitude=-49.2648"
+      "https://api.open-meteo.com/v1/forecast?latitude=" + String(gCfg.weatherLat, 6) +
+      "&longitude=" + String(gCfg.weatherLon, 6) +
       "&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,"
       "rain,weather_code,surface_pressure,wind_speed_10m,wind_direction_10m,uv_index"
       "&hourly=temperature_2m,precipitation_probability&daily=sunrise,sunset"
-      "&timezone=America%2FSao_Paulo&forecast_days=3";
+      "&timezone=auto&forecast_days=3";
   String urlHttp = urlHttps;
   urlHttp.replace("https://", "http://");
 
@@ -1679,7 +2113,7 @@ static bool fetchWeatherGoiania(WeatherData &out, String &errOut) {
   return true;
 }
 
-static bool fetchWeatherWttrGoiania(WeatherData &out, String &errOut) {
+static bool fetchWeatherWttr(WeatherData &out, String &errOut) {
   if (WiFi.status() != WL_CONNECTED) {
     errOut = "WTTR: sem WiFi";
     return false;
@@ -2111,7 +2545,16 @@ static void dataTask(void *param) {
     if (now - lastWeather >= weatherBackoffMs) {
       WeatherData next = {};
       String wErr;
-      if (fetchWeatherGoiania(next, wErr) || fetchWeatherWttrGoiania(next, wErr)) {
+      if (fetchWeatherOpenMeteo(next, wErr) || fetchWeatherWttr(next, wErr)) {
+        // Prioriza fase da lua da API (mais confiável que cálculo local).
+        char moonPhase[16] = {0};
+        int moonIllum = -1;
+        String moonErr;
+        if (fetchMoonWttr(moonPhase, moonIllum, moonErr)) {
+          strncpy(next.moonPhase, moonPhase, sizeof(next.moonPhase) - 1);
+          next.moonPhase[sizeof(next.moonPhase) - 1] = '\0';
+          next.moonIllumPct = moonIllum;
+        }
         portENTER_CRITICAL(&gMux);
         gWeather = next;
         portEXIT_CRITICAL(&gMux);
@@ -2215,6 +2658,19 @@ static Rect menuTargetRectByIndex(int idx0to7) {
   return dashboardCardRectByIndex(idx0to7);
 }
 
+static void drawGearIcon(int cx, int cy, uint16_t fg, uint16_t bg) {
+  const int r = 7;
+  tft.drawCircle(cx, cy, r, fg);
+  tft.drawCircle(cx, cy, r - 1, fg);
+
+  static const int8_t dx[8] = {0, 5, 7, 5, 0, -5, -7, -5};
+  static const int8_t dy[8] = {-7, -5, 0, 5, 7, 5, 0, -5};
+  for (int i = 0; i < 8; ++i) tft.fillRect(cx + dx[i] - 1, cy + dy[i] - 1, 3, 3, fg);
+
+  tft.fillCircle(cx, cy, 3, bg);
+  tft.drawCircle(cx, cy, 3, fg);
+}
+
 static void drawMenuScreen() {
   if (menuDrawn) return;
   tft.fillScreen(COLOR_BG);
@@ -2223,15 +2679,24 @@ static void drawMenuScreen() {
   tft.setCursor(8, 10);
   tft.print("Dashboards");
 
-  // Area do antigo card 1 agora vira apenas titulo estatico.
+  // Area do antigo card 1: titulo + atalho de configuracao.
   Rect titleRect = dashboardCardRectByIndex(1);
   tft.fillRoundRect(titleRect.x, titleRect.y, titleRect.w, titleRect.h, 8, COLOR_CARD);
   tft.drawRoundRect(titleRect.x, titleRect.y, titleRect.w, titleRect.h, 8, COLOR_BORDER);
   tft.setTextColor(COLOR_TEXT, COLOR_CARD);
   tft.setTextSize(2);
-  int titleW = tft.textWidth("Feito com ChatGPT");
-  tft.setCursor(titleRect.x + (titleRect.w - titleW) / 2, titleRect.y + (titleRect.h - 16) / 2);
-  tft.print("Feito com ChatGPT");
+  const char *title = "Feito com ChatGPT";
+  int titleW = tft.textWidth(title);
+  const int gearW = 16;
+  const int gap = 6;
+  int groupW = titleW + gap + gearW;
+  int startX = titleRect.x + (titleRect.w - groupW) / 2;
+  int textY = titleRect.y + (titleRect.h - 16) / 2;
+  tft.setCursor(startX, textY);
+  tft.print(title);
+  int gearCx = startX + titleW + gap + (gearW / 2);
+  int gearCy = titleRect.y + (titleRect.h / 2);
+  drawGearIcon(gearCx, gearCy, COLOR_TEXT, COLOR_CARD);
   tft.setTextSize(1);
 
   for (int i = 2; i <= 7; ++i) {
@@ -2278,6 +2743,778 @@ static void drawMenuScreen() {
   }
 
   menuDrawn = true;
+}
+
+static void drawSettingsScreen() {
+  if (settingsDrawn) return;
+  int w = tft.width();
+  tft.fillScreen(COLOR_BG);
+
+  // Header
+  tft.fillRect(0, 0, w, 24, COLOR_CARD_HERO);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD_HERO);
+  tft.setCursor(6, 8);
+  tft.print("MENU");
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD_HERO);
+  tft.setCursor(56, 8);
+  tft.print("Configuracao");
+
+  // Buttons
+  Rect btnPortal = {8, 32, w - 16, 30};
+  Rect btnWifi = {8, 66, w - 16, 30};
+  Rect btnTouch = {8, 100, w - 16, 30};
+  int halfW = (w - 16 - 6) / 2;
+  Rect btnClear = {8, 134, halfW, 30};
+  Rect btnTest = {8 + halfW + 6, 134, halfW, 30};
+  Rect info = {8, 168, w - 16, 62};
+
+  if (gPortalActive) {
+    tft.fillRoundRect(btnPortal.x, btnPortal.y, btnPortal.w, btnPortal.h, 10, COLOR_TEXT);
+    tft.drawRoundRect(btnPortal.x, btnPortal.y, btnPortal.w, btnPortal.h, 10, COLOR_TEXT);
+    tft.setTextColor(COLOR_BG, COLOR_TEXT);
+  } else {
+    tft.fillRoundRect(btnPortal.x, btnPortal.y, btnPortal.w, btnPortal.h, 10, COLOR_CARD);
+    tft.drawRoundRect(btnPortal.x, btnPortal.y, btnPortal.w, btnPortal.h, 10, COLOR_BORDER);
+    tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+  }
+  tft.setTextSize(2);
+  const char *portalLabel = gPortalActive ? "PORTAL ATIVO" : "ABRIR PORTAL";
+  int pW = tft.textWidth(portalLabel);
+  tft.setCursor(btnPortal.x + (btnPortal.w - pW) / 2, btnPortal.y + (btnPortal.h - 16) / 2);
+  tft.print(portalLabel);
+
+  tft.fillRoundRect(btnWifi.x, btnWifi.y, btnWifi.w, btnWifi.h, 10, COLOR_CARD);
+  tft.drawRoundRect(btnWifi.x, btnWifi.y, btnWifi.w, btnWifi.h, 10, COLOR_BORDER);
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+  const char *wifiLabel = "REDES WIFI";
+  int wW = tft.textWidth(wifiLabel);
+  tft.setCursor(btnWifi.x + (btnWifi.w - wW) / 2, btnWifi.y + (btnWifi.h - 16) / 2);
+  tft.print(wifiLabel);
+
+  tft.fillRoundRect(btnTouch.x, btnTouch.y, btnTouch.w, btnTouch.h, 10, COLOR_CARD);
+  tft.drawRoundRect(btnTouch.x, btnTouch.y, btnTouch.w, btnTouch.h, 10, COLOR_BORDER);
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+  const char *touchLabel = gTouchMap.valid ? "RECALIBRAR TOUCH" : "CALIBRAR TOUCH";
+  int tW = tft.textWidth(touchLabel);
+  tft.setCursor(btnTouch.x + (btnTouch.w - tW) / 2, btnTouch.y + (btnTouch.h - 16) / 2);
+  tft.print(touchLabel);
+
+  tft.fillRoundRect(btnClear.x, btnClear.y, btnClear.w, btnClear.h, 10, COLOR_CARD);
+  tft.drawRoundRect(btnClear.x, btnClear.y, btnClear.w, btnClear.h, 10, COLOR_BORDER);
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+  const char *clearLabel = "APAGAR WIFI";
+  int cW = tft.textWidth(clearLabel);
+  tft.setCursor(btnClear.x + (btnClear.w - cW) / 2, btnClear.y + (btnClear.h - 16) / 2);
+  tft.print(clearLabel);
+
+  tft.fillRoundRect(btnTest.x, btnTest.y, btnTest.w, btnTest.h, 10, COLOR_CARD);
+  tft.drawRoundRect(btnTest.x, btnTest.y, btnTest.w, btnTest.h, 10, COLOR_BORDER);
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+  const char *testLabel = "TESTE TOUCH";
+  int ttW = tft.textWidth(testLabel);
+  tft.setCursor(btnTest.x + (btnTest.w - ttW) / 2, btnTest.y + (btnTest.h - 16) / 2);
+  tft.print(testLabel);
+  tft.setTextSize(1);
+
+  tft.fillRoundRect(info.x, info.y, info.w, info.h, 10, COLOR_CARD);
+  tft.drawRoundRect(info.x, info.y, info.w, info.h, 10, COLOR_BORDER);
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+
+  int x0 = info.x + 8;
+  int y0 = info.y + 10;
+  if (gPortalActive) {
+    tft.setCursor(x0, y0);
+    tft.print("AP: ");
+    tft.print(gPortalSsid);
+    tft.setCursor(x0, y0 + 14);
+    tft.print("Senha: ");
+    tft.print(gPortalPass);
+    tft.setCursor(x0, y0 + 28);
+    tft.print("IP: ");
+    tft.print(gPortalIp.toString());
+    tft.setCursor(x0, y0 + 42);
+    tft.print("Touch: ");
+    tft.print(gTouchMap.valid ? "OK" : "NAO CAL.");
+  } else {
+    tft.setCursor(x0, y0);
+    tft.print("WiFi: ");
+    tft.print((WiFi.status() == WL_CONNECTED) ? "OK" : "OFF");
+    if (WiFi.status() == WL_CONNECTED) {
+      tft.print(" ");
+      tft.print(WiFi.localIP().toString());
+    }
+
+    tft.setCursor(x0, y0 + 14);
+    tft.print("SSID: ");
+    String ssid = gCfg.wifiSsid.length() ? gCfg.wifiSsid : WiFi.SSID();
+    if (!ssid.length()) ssid = "(nao definido)";
+    if (ssid.length() > 26) ssid = ssid.substring(0, 26);
+    tft.print(ssid);
+
+    tft.setCursor(x0, y0 + 28);
+    tft.print("Clima: ");
+    String city = gCfg.weatherCity.length() ? gCfg.weatherCity : "Goiania";
+    if (city.length() > 22) city = city.substring(0, 22);
+    tft.print(city);
+    tft.print(" ");
+    tft.print(String(gCfg.weatherLat, 2));
+    tft.print(",");
+    tft.print(String(gCfg.weatherLon, 2));
+
+    tft.setCursor(x0, y0 + 42);
+    tft.print("Touch: ");
+    tft.print(gTouchMap.valid ? "OK" : "NAO CAL.");
+  }
+
+  settingsDrawn = true;
+}
+
+// -------- Wi‑Fi UI --------
+static bool wifiEncIsOpen(uint8_t enc) {
+#ifdef WIFI_AUTH_OPEN
+  return enc == WIFI_AUTH_OPEN;
+#else
+  return enc == 0;
+#endif
+}
+
+static int wifiBarsFromRssi(int32_t rssi) {
+  if (rssi >= -55) return 4;
+  if (rssi >= -65) return 3;
+  if (rssi >= -75) return 2;
+  if (rssi >= -85) return 1;
+  return 0;
+}
+
+static void drawWifiBars(int xRight, int yBase, int bars, uint16_t fg, uint16_t bg) {
+  const int w = 3;
+  const int gap = 2;
+  const int maxH = 10;
+  int x = xRight - (4 * w + 3 * gap);
+  for (int i = 0; i < 4; ++i) {
+    int h = (i + 1) * (maxH / 4);
+    int y = yBase - h;
+    uint16_t c = (i < bars) ? fg : bg;
+    tft.fillRect(x, y, w, h, c);
+    x += w + gap;
+  }
+}
+
+static void startWifiScan(bool force) {
+  uint32_t now = millis();
+  if (!force && (now - gWifiScanStartMs < 4000)) return;
+  gWifiScanStartMs = now;
+  gWifiScanCount = -1;
+  gWifiScanPage = 0;
+  gWifiUiMsg = "Escaneando redes...";
+  gWifiUiMsgMs = now;
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(false, false);
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true, true);
+  wifiDrawn = false;
+}
+
+static void drawWifiScreen() {
+  if (wifiDrawn) return;
+  int w = tft.width();
+  tft.fillScreen(COLOR_BG);
+
+  // Header
+  tft.fillRect(0, 0, w, 24, COLOR_CARD_HERO);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD_HERO);
+  tft.setCursor(6, 8);
+  tft.print("VOLTAR");
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD_HERO);
+  tft.setCursor(56, 8);
+  tft.print("WiFi");
+
+  Rect btnScan = {w - 70, 0, 70, 24};
+  tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD_HERO);
+  int sW = tft.textWidth("SCAN");
+  tft.setCursor(btnScan.x + (btnScan.w - sW) / 2, 8);
+  tft.print("SCAN");
+
+  // Info
+  tft.setTextColor(COLOR_TEXT, COLOR_BG);
+  tft.setCursor(8, 30);
+  tft.print("Status: ");
+  tft.print((WiFi.status() == WL_CONNECTED) ? "OK" : "OFF");
+  if (WiFi.status() == WL_CONNECTED) {
+    tft.print(" ");
+    tft.print(WiFi.localIP().toString());
+  }
+
+  String saved = gCfg.wifiSsid.length() ? gCfg.wifiSsid : WiFi.SSID();
+  if (!saved.length()) saved = "(nao definido)";
+  if (saved.length() > 26) saved = saved.substring(0, 26);
+  tft.setCursor(8, 44);
+  tft.print("Salvo: ");
+  tft.print(saved);
+
+  tft.setTextColor(COLOR_TEXT_DIM, COLOR_BG);
+  tft.setCursor(8, 58);
+  String hint = "";
+  if (gWifiUiMsg.length() && (millis() - gWifiUiMsgMs < 7000)) {
+    hint = gWifiUiMsg;
+  } else {
+    int16_t sc = WiFi.scanComplete();
+    if (sc == -1) hint = "Escaneando...";
+    if (sc >= 0) hint = String("Encontradas: ") + String(sc) + " (toque p/ conectar)";
+    if (sc == -2) hint = "Toque SCAN para buscar redes";
+  }
+  tft.print(hint);
+
+  // List
+  const int rows = 6;
+  const int rowStep = 24;
+  const int rowH = 22;
+  const int listY = 66;
+
+  int total = (gWifiScanCount >= 0) ? (int)gWifiScanCount : 0;
+  if (total > 0) {
+    int maxPage = (total + rows - 1) / rows;
+    if (maxPage < 1) maxPage = 1;
+    if (gWifiScanPage >= maxPage) gWifiScanPage = 0;
+  } else {
+    gWifiScanPage = 0;
+  }
+  int start = gWifiScanPage * rows;
+
+  for (int i = 0; i < rows; ++i) {
+    int idx = start + i;
+    Rect r = {8, listY + i * rowStep, w - 16, rowH};
+    tft.fillRoundRect(r.x, r.y, r.w, r.h, 6, COLOR_CARD);
+    tft.drawRoundRect(r.x, r.y, r.w, r.h, 6, COLOR_BORDER);
+
+    if (idx >= total) continue;
+
+    String ssid = WiFi.SSID(idx);
+    if (!ssid.length()) ssid = "<oculta>";
+    if (ssid.length() > 20) ssid = ssid.substring(0, 20);
+    int32_t rssi = WiFi.RSSI(idx);
+    uint8_t enc = WiFi.encryptionType(idx);
+    bool open = wifiEncIsOpen(enc);
+
+    tft.setTextSize(1);
+    tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+    tft.setCursor(r.x + 8, r.y + 7);
+    tft.print(ssid);
+
+    tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD);
+    String meta = String(rssi) + "dBm";
+    int metaW = tft.textWidth(meta);
+    tft.setCursor(r.x + r.w - 62 - metaW, r.y + 7);
+    tft.print(meta);
+
+    if (!open) {
+      tft.setCursor(r.x + r.w - 58, r.y + 7);
+      tft.print("*");
+    }
+    int bars = wifiBarsFromRssi(rssi);
+    drawWifiBars(r.x + r.w - 8, r.y + r.h - 4, bars, COLOR_TEXT, COLOR_BORDER);
+  }
+
+  // Footer paging
+  int halfW = (w - 16 - 6) / 2;
+  Rect btnPrev = {8, 214, halfW, 22};
+  Rect btnNext = {8 + halfW + 6, 214, halfW, 22};
+  tft.fillRoundRect(btnPrev.x, btnPrev.y, btnPrev.w, btnPrev.h, 8, COLOR_CARD);
+  tft.drawRoundRect(btnPrev.x, btnPrev.y, btnPrev.w, btnPrev.h, 8, COLOR_BORDER);
+  tft.fillRoundRect(btnNext.x, btnNext.y, btnNext.w, btnNext.h, 8, COLOR_CARD);
+  tft.drawRoundRect(btnNext.x, btnNext.y, btnNext.w, btnNext.h, 8, COLOR_BORDER);
+
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+  tft.setCursor(btnPrev.x + 10, btnPrev.y + 6);
+  tft.print("<");
+  tft.setCursor(btnNext.x + btnNext.w - 16, btnNext.y + 6);
+  tft.print(">");
+
+  wifiDrawn = true;
+}
+
+static void wifiLoop() {
+  if (currentScreen != SCREEN_WIFI) return;
+  int16_t sc = WiFi.scanComplete();
+  if (sc >= 0) {
+    if (gWifiScanCount != sc) {
+      gWifiScanCount = sc;
+      wifiDrawn = false;
+    }
+  } else if (sc == -2) {
+    // falhou ou ainda nao iniciou
+    if (gWifiScanCount != -1) {
+      gWifiScanCount = -1;
+      wifiDrawn = false;
+    }
+  }
+  if (!wifiDrawn) drawWifiScreen();
+}
+
+static void handleWifiTouch(int x, int y) {
+  if (pointInRectPad(x, y, menuButtonRect(), 6)) {
+    WiFi.scanDelete();
+    switchToSettings();
+    return;
+  }
+
+  int w = tft.width();
+  Rect btnScan = {w - 70, 0, 70, 24};
+  if (pointInRectPad(x, y, btnScan, 4)) {
+    startWifiScan(true);
+    return;
+  }
+
+  int halfW = (w - 16 - 6) / 2;
+  Rect btnPrev = {8, 214, halfW, 22};
+  Rect btnNext = {8 + halfW + 6, 214, halfW, 22};
+  if (pointInRectPad(x, y, btnPrev, 6)) {
+    if (gWifiScanPage > 0) gWifiScanPage--;
+    wifiDrawn = false;
+    drawWifiScreen();
+    return;
+  }
+  if (pointInRectPad(x, y, btnNext, 6)) {
+    gWifiScanPage++;
+    wifiDrawn = false;
+    drawWifiScreen();
+    return;
+  }
+
+  if (gWifiScanCount < 0) return;
+  const int rows = 6;
+  const int rowStep = 24;
+  const int listY = 66;
+  if (y < listY || y >= (listY + rows * rowStep)) return;
+  int row = (y - listY) / rowStep;
+  int idx = gWifiScanPage * rows + row;
+  if (idx < 0 || idx >= gWifiScanCount) return;
+  switchToWifiPass(idx);
+}
+
+static void drawWifiPassScreen() {
+  if (wifiPassDrawn) return;
+  int w = tft.width();
+  tft.fillScreen(COLOR_BG);
+
+  // Header
+  tft.fillRect(0, 0, w, 24, COLOR_CARD_HERO);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD_HERO);
+  tft.setCursor(6, 8);
+  tft.print("REDES");
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD_HERO);
+  tft.setCursor(56, 8);
+  tft.print("Senha WiFi");
+
+  // Info
+  tft.setTextColor(COLOR_TEXT, COLOR_BG);
+  tft.setCursor(8, 30);
+  tft.print("SSID: ");
+  String ssid = gWifiSelectedSsid;
+  if (!ssid.length()) ssid = "(nao definido)";
+  if (ssid.length() > 26) ssid = ssid.substring(0, 26);
+  tft.print(ssid);
+
+  auto maskPass = [&]() -> String {
+    int n = (int)gWifiPassInput.length();
+    if (n <= 0) return String("(vazio)");
+    int shown = n;
+    if (shown > 24) shown = 24;
+    String out;
+    if (n > shown) out += "...";
+    for (int i = 0; i < shown; ++i) out += "*";
+    return out;
+  };
+
+  tft.setCursor(8, 44);
+  tft.print("Senha: ");
+  tft.print(maskPass());
+  tft.print(" (");
+  tft.print((int)gWifiPassInput.length());
+  tft.print(")");
+
+  tft.setTextColor(COLOR_TEXT_DIM, COLOR_BG);
+  tft.setCursor(8, 58);
+  if (gWifiUiMsg.length() && (millis() - gWifiUiMsgMs < 8000)) {
+    tft.print(gWifiUiMsg);
+  } else {
+    if (wifiEncIsOpen(gWifiSelectedEnc))
+      tft.print("Rede aberta: senha pode ficar vazia");
+    else
+      tft.print("Digite a senha e toque CONECTAR");
+  }
+
+  // Keyboard grid (10 cols x 4 rows)
+  const int cols = 10;
+  const int gapX = 2;
+  const int gapY = 4;
+  const int keyH = 24;
+  const int gridW = (w - 16);
+  int keyW = (gridW - gapX * (cols - 1)) / cols;
+  if (keyW < 22) keyW = 22;
+  int usedW = keyW * cols + gapX * (cols - 1);
+  int x0 = (w - usedW) / 2;
+  int y0 = 70;
+
+  auto keyRect = [&](int row, int col) -> Rect {
+    return {x0 + col * (keyW + gapX), y0 + row * (keyH + gapY), keyW, keyH};
+  };
+
+  auto keyLabelAt = [&](int row, int col) -> String {
+    if (!gWifiKbSymbols) {
+      static const char *ROW0 = "qwertyuiop";
+      static const char *ROW1 = "asdfghjkl<";
+      static const char *ROW2 = "zxcvbnm_.-";
+      static const char *ROW3 = "1234567890";
+      const char *rows[] = {ROW0, ROW1, ROW2, ROW3};
+      char ch = rows[row][col];
+      if (ch >= 'a' && ch <= 'z' && gWifiKbShift) ch = (char)toupper((int)ch);
+      return String(ch);
+    } else {
+      static const char *ROW0 = "1234567890";
+      static const char *ROW1 = "!@#$%&*()?";
+      static const char *ROW2 = "+-_=/:;.,<";
+      static const char *ROW3 = "[]{}<>\\\"'~";
+      const char *rows[] = {ROW0, ROW1, ROW2, ROW3};
+      return String(rows[row][col]);
+    }
+  };
+
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < cols; ++col) {
+      Rect r = keyRect(row, col);
+      tft.fillRoundRect(r.x, r.y, r.w, r.h, 6, COLOR_CARD);
+      tft.drawRoundRect(r.x, r.y, r.w, r.h, 6, COLOR_BORDER);
+      tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+      tft.setTextSize(1);
+      String lab = keyLabelAt(row, col);
+      int tw = tft.textWidth(lab);
+      tft.setCursor(r.x + (r.w - tw) / 2, r.y + 7);
+      tft.print(lab);
+    }
+  }
+
+  // Action row
+  int actY = y0 + 4 * (keyH + gapY);
+  int actGap = 6;
+  int actW = (w - 16 - 3 * actGap) / 4;
+  Rect btnToggle = {8, actY, actW, 22};
+  Rect btnShift = {8 + actW + actGap, actY, actW, 22};
+  Rect btnSpace = {8 + 2 * (actW + actGap), actY, actW, 22};
+  Rect btnClear = {8 + 3 * (actW + actGap), actY, actW, 22};
+
+  auto drawBtn = [&](const Rect &r, const String &label, bool active) {
+    uint16_t fill = active ? COLOR_TEXT : COLOR_CARD;
+    uint16_t text = active ? COLOR_BG : COLOR_TEXT;
+    uint16_t border = active ? COLOR_TEXT : COLOR_BORDER;
+    tft.fillRoundRect(r.x, r.y, r.w, r.h, 8, fill);
+    tft.drawRoundRect(r.x, r.y, r.w, r.h, 8, border);
+    tft.setTextColor(text, fill);
+    int tw = tft.textWidth(label);
+    tft.setCursor(r.x + (r.w - tw) / 2, r.y + 6);
+    tft.print(label);
+  };
+
+  drawBtn(btnToggle, gWifiKbSymbols ? "ABC" : "123", gWifiKbSymbols);
+  drawBtn(btnShift, "Aa", (!gWifiKbSymbols) && gWifiKbShift);
+  drawBtn(btnSpace, "ESP", false);
+  drawBtn(btnClear, "LIM", false);
+
+  // Connect button
+  Rect btnConn = {8, 214, w - 16, 22};
+  tft.fillRoundRect(btnConn.x, btnConn.y, btnConn.w, btnConn.h, 10, COLOR_CARD);
+  tft.drawRoundRect(btnConn.x, btnConn.y, btnConn.w, btnConn.h, 10, COLOR_BORDER);
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD);
+  tft.setTextSize(2);
+  const char *connLabel = "CONECTAR";
+  int cW = tft.textWidth(connLabel);
+  tft.setCursor(btnConn.x + (btnConn.w - cW) / 2, btnConn.y + 3);
+  tft.print(connLabel);
+  tft.setTextSize(1);
+
+  wifiPassDrawn = true;
+}
+
+static void handleWifiPassTouch(int x, int y) {
+  if (pointInRectPad(x, y, menuButtonRect(), 6)) {
+    switchToWifi();
+    return;
+  }
+
+  int w = tft.width();
+  Rect btnConn = {8, 214, w - 16, 22};
+  if (pointInRectPad(x, y, btnConn, 6)) {
+    wifiConnectSelected();
+    wifiPassDrawn = false;
+    drawWifiPassScreen();
+    return;
+  }
+
+  // Action row
+  int actY = 70 + 4 * (24 + 4);
+  int actGap = 6;
+  int actW = (w - 16 - 3 * actGap) / 4;
+  Rect btnToggle = {8, actY, actW, 22};
+  Rect btnShift = {8 + actW + actGap, actY, actW, 22};
+  Rect btnSpace = {8 + 2 * (actW + actGap), actY, actW, 22};
+  Rect btnClear = {8 + 3 * (actW + actGap), actY, actW, 22};
+
+  if (pointInRectPad(x, y, btnToggle, 6)) {
+    gWifiKbSymbols = !gWifiKbSymbols;
+    if (gWifiKbSymbols) gWifiKbShift = false;
+    wifiPassDrawn = false;
+    drawWifiPassScreen();
+    return;
+  }
+  if (pointInRectPad(x, y, btnShift, 6)) {
+    if (!gWifiKbSymbols) gWifiKbShift = !gWifiKbShift;
+    wifiPassDrawn = false;
+    drawWifiPassScreen();
+    return;
+  }
+  if (pointInRectPad(x, y, btnSpace, 6)) {
+    if (gWifiPassInput.length() < 63) gWifiPassInput += " ";
+    wifiPassDrawn = false;
+    drawWifiPassScreen();
+    return;
+  }
+  if (pointInRectPad(x, y, btnClear, 6)) {
+    gWifiPassInput = "";
+    wifiPassDrawn = false;
+    drawWifiPassScreen();
+    return;
+  }
+
+  // Keyboard grid
+  const int cols = 10;
+  const int gapX = 2;
+  const int gapY = 4;
+  const int keyH = 24;
+  const int gridW = (w - 16);
+  int keyW = (gridW - gapX * (cols - 1)) / cols;
+  if (keyW < 22) keyW = 22;
+  int usedW = keyW * cols + gapX * (cols - 1);
+  int x0 = (w - usedW) / 2;
+  int y0 = 70;
+
+  if (y < y0 || y >= (y0 + 4 * (keyH + gapY))) return;
+  int row = (y - y0) / (keyH + gapY);
+  int col = (x - x0) / (keyW + gapX);
+  if (col < 0 || col >= cols) return;
+  Rect r = {x0 + col * (keyW + gapX), y0 + row * (keyH + gapY), keyW, keyH};
+  if (!pointInRectPad(x, y, r, 0)) return;
+
+  char ch = '\0';
+  if (!gWifiKbSymbols) {
+    static const char *ROW0 = "qwertyuiop";
+    static const char *ROW1 = "asdfghjkl<";
+    static const char *ROW2 = "zxcvbnm_.-";
+    static const char *ROW3 = "1234567890";
+    const char *rows[] = {ROW0, ROW1, ROW2, ROW3};
+    ch = rows[row][col];
+    if (ch >= 'a' && ch <= 'z' && gWifiKbShift) ch = (char)toupper((int)ch);
+  } else {
+    static const char *ROW0 = "1234567890";
+    static const char *ROW1 = "!@#$%&*()?";
+    static const char *ROW2 = "+-_=/:;.,<";
+    static const char *ROW3 = "[]{}<>\\\"'~";
+    const char *rows[] = {ROW0, ROW1, ROW2, ROW3};
+    ch = rows[row][col];
+  }
+
+  if (ch == '<') {
+    if (gWifiPassInput.length()) gWifiPassInput.remove(gWifiPassInput.length() - 1);
+  } else {
+    if (gWifiPassInput.length() < 63) {
+      gWifiPassInput += String(ch);
+    }
+  }
+  wifiPassDrawn = false;
+  drawWifiPassScreen();
+}
+
+static const char *wlStatusName(wl_status_t s) {
+  switch (s) {
+    case WL_IDLE_STATUS:
+      return "IDLE";
+    case WL_NO_SSID_AVAIL:
+      return "SEM SSID";
+    case WL_SCAN_COMPLETED:
+      return "SCAN OK";
+    case WL_CONNECTED:
+      return "CONECTADO";
+    case WL_CONNECT_FAILED:
+      return "FALHOU";
+    case WL_CONNECTION_LOST:
+      return "PERDEU";
+    case WL_DISCONNECTED:
+      return "DESC";
+    default:
+      return "N/D";
+  }
+}
+
+static void wifiConnectSelected() {
+  if (!gWifiSelectedSsid.length()) {
+    gWifiUiMsg = "Selecione uma rede";
+    gWifiUiMsgMs = millis();
+    return;
+  }
+
+  if (!wifiEncIsOpen(gWifiSelectedEnc)) {
+    int n = (int)gWifiPassInput.length();
+    if (n < 8) {
+      gWifiUiMsg = "Senha invalida (min 8)";
+      gWifiUiMsgMs = millis();
+      return;
+    }
+  } else {
+    // Rede aberta: garante que a senha fique vazia (evita falhar por tentar WPA com pass preenchida).
+    gWifiPassInput = "";
+  }
+
+  // Salva configuracao antes de conectar (persiste para boot/reconexao).
+  gCfg.wifiSsid = gWifiSelectedSsid;
+  gCfg.wifiPass = gWifiPassInput;
+  cfgSaveToNvs();
+  gTimeSynced = false;
+
+  gWifiUiMsg = "Conectando...";
+  gWifiUiMsgMs = millis();
+  wifiPassDrawn = false;
+  drawWifiPassScreen();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+  WiFi.disconnect(false, false);
+  delay(150);
+
+  if (gWifiPassInput.length())
+    WiFi.begin(gWifiSelectedSsid.c_str(), gWifiPassInput.c_str());
+  else
+    WiFi.begin(gWifiSelectedSsid.c_str());
+
+  uint32_t t0 = millis();
+  uint32_t lastUi = 0;
+  while (millis() - t0 < 20000) {
+    wl_status_t st = WiFi.status();
+    if (st == WL_CONNECTED) break;
+    if (millis() - lastUi > 900) {
+      gWifiUiMsg = String("Conectando (") + wlStatusName(st) + ")...";
+      gWifiUiMsgMs = millis();
+      wifiPassDrawn = false;
+      drawWifiPassScreen();
+      lastUi = millis();
+    }
+    delay(80);
+  }
+
+  wl_status_t final = WiFi.status();
+  if (final == WL_CONNECTED) {
+    gWifiUiMsg = String("Conectado: ") + WiFi.localIP().toString();
+    gWifiUiMsgMs = millis();
+    recordFailure(FAIL_NONE, "");
+    wifiPassDrawn = false;
+    drawWifiPassScreen();
+    delay(900);
+    switchToSettings();
+    return;
+  }
+
+  gWifiUiMsg = String("Falha: ") + wlStatusName(final);
+  gWifiUiMsgMs = millis();
+  recordFailure(FAIL_WIFI, gWifiUiMsg);
+}
+
+static void drawTouchTestScreen() {
+  if (touchTestDrawn) return;
+  int w = tft.width();
+  int h = tft.height();
+  tft.fillScreen(COLOR_BG);
+
+  // Header
+  tft.fillRect(0, 0, w, 24, COLOR_CARD_HERO);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD_HERO);
+  tft.setCursor(6, 8);
+  tft.print("VOLTAR");
+  tft.setTextColor(COLOR_TEXT, COLOR_CARD_HERO);
+  tft.setCursor(56, 8);
+  tft.print("Teste Touch");
+
+  tft.setTextColor(COLOR_TEXT, COLOR_BG);
+  tft.setCursor(8, 30);
+  tft.print("Toque/arraste: mostra Raw/Map + ponto.");
+
+  Rect canvas = {8, 86, w - 16, h - 94};
+  tft.fillRoundRect(canvas.x, canvas.y, canvas.w, canvas.h, 10, COLOR_CARD);
+  tft.drawRoundRect(canvas.x, canvas.y, canvas.w, canvas.h, 10, COLOR_BORDER);
+
+  touchTestDrawn = true;
+}
+
+static void renderTouchTestDynamic() {
+  static int lastDotX = -1;
+  static int lastDotY = -1;
+
+  int w = tft.width();
+  int h = tft.height();
+  Rect canvas = {8, 86, w - 16, h - 94};
+
+  uint16_t rx = 0, ry = 0;
+  bool down = touchReadRaw(rx, ry);
+  uint16_t mx = 0, my = 0;
+  bool mapped = false;
+  if (down) mapped = touchMapRawToScreen(rx, ry, mx, my);
+
+  // Text area
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_TEXT, COLOR_BG);
+  tft.fillRect(8, 44, w - 16, 36, COLOR_BG);
+  tft.setCursor(8, 44);
+  tft.print("Raw: ");
+  if (down) {
+    tft.print(rx);
+    tft.print(",");
+    tft.print(ry);
+    tft.print("  Z:");
+    tft.print(touchLastZ);
+  } else {
+    tft.print("--,--  Z:--");
+  }
+
+  tft.setCursor(8, 58);
+  tft.print("Map: ");
+  if (down && mapped) {
+    tft.print(mx);
+    tft.print(",");
+    tft.print(my);
+  } else {
+    tft.print("--,--");
+  }
+
+  tft.setCursor(8, 72);
+  tft.print("Cal: ");
+  tft.print(gTouchMap.valid ? "OK" : "NAO CAL.");
+
+  // Dot (scaled into canvas)
+  if (lastDotX >= 0 && lastDotY >= 0) {
+    tft.fillCircle(lastDotX, lastDotY, 4, COLOR_CARD);
+    lastDotX = -1;
+    lastDotY = -1;
+  }
+  if (down && mapped) {
+    int dotX = canvas.x + (int)((uint32_t)mx * (uint32_t)(canvas.w - 1) / (uint32_t)(w - 1));
+    int dotY = canvas.y + (int)((uint32_t)my * (uint32_t)(canvas.h - 1) / (uint32_t)(h - 1));
+    tft.fillCircle(dotX, dotY, 4, COLOR_TEXT);
+    lastDotX = dotX;
+    lastDotY = dotY;
+  }
 }
 
 static void drawFinanceHeader() {
@@ -2434,7 +3671,9 @@ static void drawWeatherLayout() {
   tft.setCursor(6, 8);
   tft.print("MENU");
   tft.setCursor(52, 8);
-  tft.print("Goiania (GO)");
+  String city = gCfg.weatherCity.length() ? gCfg.weatherCity : "Clima";
+  if (city.length() > 18) city = city.substring(0, 18);
+  tft.print(city);
 
   Rect hero = {8, 28, tft.width() - 16, 48};
   tft.drawRoundRect(hero.x, hero.y, hero.w, hero.h, 8, COLOR_WEATHER_BORDER);
@@ -3156,6 +4395,8 @@ static void renderChartScreen() {
 }
 
 static void switchToMenu() {
+  if (gPortalActive) stopConfigPortal();
+  gWifiWizardActive = false;
   currentScreen = SCREEN_MENU;
   menuDrawn = false;
   drawMenuScreen();
@@ -3264,6 +4505,56 @@ static void switchToReservatorios() {
   renderReservatoriosPartial();
 }
 
+static void switchToSettings() {
+  currentScreen = SCREEN_SETTINGS;
+  gWifiWizardActive = false;
+  settingsDrawn = false;
+  drawSettingsScreen();
+}
+
+static void switchToTouchTest() {
+  currentScreen = SCREEN_TOUCHTEST;
+  touchTestDrawn = false;
+  lastTouchTestRenderMs = 0;
+  drawTouchTestScreen();
+  renderTouchTestDynamic();
+}
+
+static void switchToWifi() {
+  if (gPortalActive) stopConfigPortal();
+  gWifiWizardActive = true;
+  currentScreen = SCREEN_WIFI;
+  wifiDrawn = false;
+  gWifiScanPage = 0;
+  gWifiSelectedIndex = -1;
+  gWifiSelectedSsid = "";
+  gWifiPassInput = "";
+  gWifiKbShift = false;
+  gWifiKbSymbols = false;
+  gWifiUiMsg = "";
+  gWifiUiMsgMs = 0;
+  startWifiScan(true);
+  drawWifiScreen();
+}
+
+static void switchToWifiPass(int scanIndex) {
+  if (scanIndex < 0) return;
+  gWifiWizardActive = true;
+  currentScreen = SCREEN_WIFIPASS;
+  wifiPassDrawn = false;
+  gWifiSelectedIndex = scanIndex;
+  gWifiSelectedSsid = WiFi.SSID(scanIndex);
+  gWifiSelectedEnc = WiFi.encryptionType(scanIndex);
+  WiFi.scanDelete();  // libera memoria do scan (SSID/enc ja copiados)
+  gWifiScanCount = -1;
+  if (gCfg.wifiSsid == gWifiSelectedSsid) gWifiPassInput = gCfg.wifiPass;
+  gWifiKbShift = false;
+  gWifiKbSymbols = false;
+  gWifiUiMsg = "";
+  gWifiUiMsgMs = 0;
+  drawWifiPassScreen();
+}
+
 // -------- touch --------
 static uint16_t touchReadRawChannel(uint8_t command) {
   digitalWrite(PIN_TOUCH_CS, LOW);
@@ -3285,56 +4576,316 @@ static uint16_t touchReadRawChannel(uint8_t command) {
   return (v >> 3) & 0x0FFF;
 }
 
-static bool readTouchPoint(uint16_t &x, uint16_t &y) {
-  bool irqTouch = (digitalRead(PIN_TOUCH_IRQ) == LOW);
+static bool touchReadRaw(uint16_t &rx, uint16_t &ry) {
   uint16_t z1 = touchReadRawChannel(0xB0);
   uint16_t z2 = touchReadRawChannel(0xC0);
-  bool pressureTouch = (z1 > 20 && z1 < 4090 && z2 > 20 && z2 < 4090);
-  if (!irqTouch && !pressureTouch) return false;
+  int z = (int)z1 + 4095 - (int)z2;
+  touchLastZ = z;
+  if (z < (int)TOUCH_Z_THRESHOLD) return false;
 
-  uint16_t sx[5], sy[5];
-  for (int i = 0; i < 5; ++i) {
-    sx[i] = touchReadRawChannel(0xD0);
-    sy[i] = touchReadRawChannel(0x90);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    uint16_t sx[7], sy[7];
+    for (int i = 0; i < 7; ++i) {
+      sx[i] = touchReadRawChannel(0xD0);
+      sy[i] = touchReadRawChannel(0x90);
+    }
+
+    for (int i = 1; i < 7; ++i) {
+      uint16_t kx = sx[i], ky = sy[i];
+      int j = i - 1;
+      while (j >= 0 && sx[j] > kx) {
+        sx[j + 1] = sx[j];
+        --j;
+      }
+      sx[j + 1] = kx;
+      j = i - 1;
+      while (j >= 0 && sy[j] > ky) {
+        sy[j + 1] = sy[j];
+        --j;
+      }
+      sy[j + 1] = ky;
+    }
+
+    rx = sx[3];
+    ry = sy[3];
+
+    // Usa faixa "interna" (descarta extremos) para tolerar 1 amostra ruim.
+    if ((sx[5] - sx[1]) > TOUCH_RAW_SPREAD_MAX || (sy[5] - sy[1]) > TOUCH_RAW_SPREAD_MAX) {
+      delay(2);
+      continue;
+    }
+
+    if (rx < 20 || rx > 4090 || ry < 20 || ry > 4090) {
+      delay(2);
+      continue;
+    }
+
+    return true;
   }
 
-  for (int i = 1; i < 5; ++i) {
-    uint16_t kx = sx[i], ky = sy[i];
-    int j = i - 1;
-    while (j >= 0 && sx[j] > kx) {
-      sx[j + 1] = sx[j];
-      --j;
-    }
-    sx[j + 1] = kx;
-    j = i - 1;
-    while (j >= 0 && sy[j] > ky) {
-      sy[j + 1] = sy[j];
-      --j;
-    }
-    sy[j + 1] = ky;
+  return false;
+}
+
+static bool touchMapLoadFromNvs() {
+  gTouchMap.valid = false;
+  touchPrefs.begin("touchmap", true);
+  uint32_t v = touchPrefs.getUInt("v", 0);
+  bool ok = touchPrefs.getBool("ok", false);
+  if (v != TOUCH_MAP_VERSION || !ok) {
+    touchPrefs.end();
+    return false;
   }
+  gTouchMap.a = touchPrefs.getFloat("a", 0.0f);
+  gTouchMap.b = touchPrefs.getFloat("b", 0.0f);
+  gTouchMap.c = touchPrefs.getFloat("c", 0.0f);
+  gTouchMap.d = touchPrefs.getFloat("d", 0.0f);
+  gTouchMap.e = touchPrefs.getFloat("e", 0.0f);
+  gTouchMap.f = touchPrefs.getFloat("f", 0.0f);
+  gTouchMap.screenW = touchPrefs.getUShort("w", 0);
+  gTouchMap.screenH = touchPrefs.getUShort("h", 0);
+  touchPrefs.end();
 
-  uint16_t rx = sx[2], ry = sy[2];
-  if (rx < 100 || rx > 4000 || ry < 100 || ry > 4000) return false;
+  if (gTouchMap.screenW != (uint16_t)tft.width() || gTouchMap.screenH != (uint16_t)tft.height()) return false;
 
+  gTouchMap.valid = true;
+  return true;
+}
+
+static void touchMapSaveToNvs() {
+  touchPrefs.begin("touchmap", false);
+  touchPrefs.putUInt("v", TOUCH_MAP_VERSION);
+  touchPrefs.putBool("ok", gTouchMap.valid);
+  touchPrefs.putFloat("a", gTouchMap.a);
+  touchPrefs.putFloat("b", gTouchMap.b);
+  touchPrefs.putFloat("c", gTouchMap.c);
+  touchPrefs.putFloat("d", gTouchMap.d);
+  touchPrefs.putFloat("e", gTouchMap.e);
+  touchPrefs.putFloat("f", gTouchMap.f);
+  touchPrefs.putUShort("w", (uint16_t)tft.width());
+  touchPrefs.putUShort("h", (uint16_t)tft.height());
+  touchPrefs.end();
+}
+
+static void touchMapClear() {
+  touchPrefs.begin("touchmap", false);
+  touchPrefs.clear();
+  touchPrefs.end();
+  gTouchMap.valid = false;
+}
+
+static void touchDrawCrosshair(int x, int y) {
+  tft.drawCircle(x, y, 12, COLOR_TEXT);
+  tft.drawLine(x - 14, y, x + 14, y, COLOR_TEXT);
+  tft.drawLine(x, y - 14, x, y + 14, COLOR_TEXT);
+}
+
+static bool touchComputeMap3pt(const uint16_t rx[3], const uint16_t ry[3], const int sx[3], const int sy[3],
+                               TouchMap &out) {
+  float x1 = (float)rx[0], y1 = (float)ry[0];
+  float x2 = (float)rx[1], y2 = (float)ry[1];
+  float x3 = (float)rx[2], y3 = (float)ry[2];
+  float denom = x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2);
+  if (fabsf(denom) < 0.0001f) return false;
+
+  float sx1 = (float)sx[0], sx2 = (float)sx[1], sx3 = (float)sx[2];
+  float sy1 = (float)sy[0], sy2 = (float)sy[1], sy3 = (float)sy[2];
+
+  out.a = (sx1 * (y2 - y3) + sx2 * (y3 - y1) + sx3 * (y1 - y2)) / denom;
+  out.b = (sx1 * (x3 - x2) + sx2 * (x1 - x3) + sx3 * (x2 - x1)) / denom;
+  out.c = (sx1 * (x2 * y3 - x3 * y2) + sx2 * (x3 * y1 - x1 * y3) + sx3 * (x1 * y2 - x2 * y1)) / denom;
+
+  out.d = (sy1 * (y2 - y3) + sy2 * (y3 - y1) + sy3 * (y1 - y2)) / denom;
+  out.e = (sy1 * (x3 - x2) + sy2 * (x1 - x3) + sy3 * (x2 - x1)) / denom;
+  out.f = (sy1 * (x2 * y3 - x3 * y2) + sy2 * (x3 * y1 - x1 * y3) + sy3 * (x1 * y2 - x2 * y1)) / denom;
+
+  out.screenW = (uint16_t)tft.width();
+  out.screenH = (uint16_t)tft.height();
+  out.valid = true;
+  return true;
+}
+
+static bool touchMapApply(const TouchMap &m, uint16_t rx, uint16_t ry, uint16_t &x, uint16_t &y) {
+  if (!m.valid) return false;
+  float fx = m.a * (float)rx + m.b * (float)ry + m.c;
+  float fy = m.d * (float)rx + m.e * (float)ry + m.f;
+  int ix = (int)lroundf(fx);
+  int iy = (int)lroundf(fy);
+  if (ix < 0) ix = 0;
+  if (iy < 0) iy = 0;
+  if (ix >= (int)tft.width()) ix = tft.width() - 1;
+  if (iy >= (int)tft.height()) iy = tft.height() - 1;
+  x = (uint16_t)ix;
+  y = (uint16_t)iy;
+  return true;
+}
+
+static bool touchMapRawToScreen(uint16_t rx, uint16_t ry, uint16_t &x, uint16_t &y) {
+  if (gTouchMap.valid) return touchMapApply(gTouchMap, rx, ry, x, y);
+
+  // Fallback (antes da calibração)
   const int rawXMin = 250, rawXMax = 3850, rawYMin = 220, rawYMax = 3800;
   long mx = map((long)ry, rawYMin, rawYMax, 0, tft.width() - 1);
   long my = map((long)rx, rawXMin, rawXMax, tft.height() - 1, 0);
-
   if (mx < 0) mx = 0;
   if (mx >= tft.width()) mx = tft.width() - 1;
   if (my < 0) my = 0;
   if (my >= tft.height()) my = tft.height() - 1;
-
   x = (uint16_t)mx;
   y = (uint16_t)my;
   return true;
 }
 
+static bool touchCaptureCalibrationPoint(int sx, int sy, uint16_t &outRx, uint16_t &outRy) {
+  // Wait for press
+  uint32_t t0 = millis();
+  while (millis() - t0 < 20000) {
+    uint16_t rx, ry;
+    if (touchReadRaw(rx, ry)) {
+      // Collect samples while pressed
+      const int N = 24;
+      uint16_t xs[N];
+      uint16_t ys[N];
+      int n = 0;
+      uint32_t tPress = millis();
+      while (millis() - tPress < 900 && n < N) {
+        if (touchReadRaw(rx, ry)) {
+          xs[n] = rx;
+          ys[n] = ry;
+          n++;
+        }
+        delay(12);
+      }
+      if (n < 6) return false;
+
+      // Sort and trimmed mean
+      for (int i = 1; i < n; ++i) {
+        uint16_t kx = xs[i], ky = ys[i];
+        int j = i - 1;
+        while (j >= 0 && xs[j] > kx) {
+          xs[j + 1] = xs[j];
+          --j;
+        }
+        xs[j + 1] = kx;
+        j = i - 1;
+        while (j >= 0 && ys[j] > ky) {
+          ys[j + 1] = ys[j];
+          --j;
+        }
+        ys[j + 1] = ky;
+      }
+      int trim = n / 5;  // 20%
+      int lo = trim;
+      int hi = n - trim;
+      uint32_t sumX = 0, sumY = 0;
+      for (int i = lo; i < hi; ++i) {
+        sumX += xs[i];
+        sumY += ys[i];
+      }
+      outRx = (uint16_t)(sumX / (uint32_t)(hi - lo));
+      outRy = (uint16_t)(sumY / (uint32_t)(hi - lo));
+
+      // Visual feedback
+      tft.fillCircle(sx, sy, 4, COLOR_TEXT);
+
+      // Wait for release
+      while (touchReadRaw(rx, ry)) delay(20);
+      delay(120);
+      return true;
+    }
+    delay(10);
+  }
+  return false;
+}
+
+static void touchCalibrateWizard(bool force) {
+  if (!force && touchMapLoadFromNvs()) return;
+
+  ScreenMode returnScreen = currentScreen;
+  if (gPortalActive) stopConfigPortal();
+  touchMapClear();
+  currentScreen = SCREEN_TOUCHCAL;
+  settingsDrawn = false;
+
+  for (;;) {
+    int w = tft.width();
+    int h = tft.height();
+    int m = 18;
+
+    int sx[4] = {m, w - 1 - m, m, w - 1 - m};
+    int sy[4] = {m, m, h - 1 - m, h - 1 - m};
+    uint16_t rx[4] = {0}, ry[4] = {0};
+
+    tft.fillScreen(COLOR_BG);
+    tft.setTextSize(1);
+    tft.setTextColor(COLOR_TEXT, COLOR_BG);
+    tft.setCursor(8, 8);
+    tft.print("Calibrar touch");
+    tft.setCursor(8, 22);
+    tft.print("Toque nos alvos (1/4..4/4)");
+
+    bool ok = true;
+    for (int i = 0; i < 4; ++i) {
+      // Draw target
+      touchDrawCrosshair(sx[i], sy[i]);
+      tft.fillRect(0, 230, w, 10, COLOR_BG);
+      tft.setCursor(8, 230);
+      tft.print("Alvo ");
+      tft.print(i + 1);
+      tft.print("/4");
+
+      if (!touchCaptureCalibrationPoint(sx[i], sy[i], rx[i], ry[i])) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+
+    TouchMap candidate = gTouchMap;
+    uint16_t triRx[3] = {rx[0], rx[1], rx[2]};
+    uint16_t triRy[3] = {ry[0], ry[1], ry[2]};
+    int triSx[3] = {sx[0], sx[1], sx[2]};
+    int triSy[3] = {sy[0], sy[1], sy[2]};
+    if (!touchComputeMap3pt(triRx, triRy, triSx, triSy, candidate)) continue;
+
+    uint16_t vx = 0, vy = 0;
+    if (!touchMapApply(candidate, rx[3], ry[3], vx, vy)) continue;
+    int dx = (int)vx - sx[3];
+    int dy = (int)vy - sy[3];
+    int err2 = dx * dx + dy * dy;
+    if (err2 > (35 * 35)) {
+      tft.fillRect(0, 210, w, 30, COLOR_BG);
+      tft.setCursor(8, 212);
+      tft.print("Erro alto. Refazendo...");
+      delay(900);
+      continue;
+    }
+
+    gTouchMap = candidate;
+    gTouchMap.valid = true;
+    touchMapSaveToNvs();
+
+    tft.fillRect(0, 210, w, 30, COLOR_BG);
+    tft.setCursor(8, 212);
+    tft.print("OK! Touch calibrado.");
+    delay(800);
+    break;
+  }
+
+  if (returnScreen == SCREEN_SETTINGS)
+    switchToSettings();
+  else
+    switchToMenu();
+}
+
+static bool readTouchPoint(uint16_t &x, uint16_t &y) {
+  uint16_t rx = 0, ry = 0;
+  if (!touchReadRaw(rx, ry)) return false;
+  return touchMapRawToScreen(rx, ry, x, y);
+}
+
 static void handleHomeTouch(int x, int y) {
-  // MENU button (calibrated with fallback area)
-  if (isNearTouchPoint(x, y, menuTouchX[0], menuTouchY[0], 36) ||
-      pointInRect(x, y, menuButtonRect())) {
+  // MENU button
+  if (pointInRectPad(x, y, menuButtonRect(), 6)) {
     switchToMenu();
     return;
   }
@@ -3352,45 +4903,121 @@ static void handleHomeTouch(int x, int y) {
     return;
   }
 
-  ChartAsset tapped = CHART_COUNT;
-  if (findTouchedAssetByCalibration(x, y, tapped)) {
-    currentChartAsset = tapped;
+  if (pointInRectPad(x, y, heroCardRect(), 6)) {
+    currentChartAsset = CHART_BTC_USD;
     switchToChart();
+    return;
+  }
+  for (int row = 0; row < 3; ++row) {
+    for (int col = 0; col < 2; ++col) {
+      Rect r = gridCardRect(col, row);
+      if (pointInRectPad(x, y, r, 6)) {
+        currentChartAsset = cardToAssetRectOrder(col, row);
+        switchToChart();
+        return;
+      }
+    }
   }
 }
 
 static void handleMenuTouch(int x, int y) {
-  // Calibracao de menu travada: nao reabre em runtime.
+  Rect titleRect = dashboardCardRectByIndex(1);
+  Rect financeRect = dashboardCardRectByIndex(2);
+  Rect weatherRect = dashboardCardRectByIndex(3);
+  Rect singrehRect = dashboardCardRectByIndex(4);
+  Rect astroRect = dashboardCardRectByIndex(5);
+  Rect statusRect = dashboardCardRectByIndex(6);
+  Rect reservRect = dashboardCardRectByIndex(7);
 
-  int best = -1;
-  int bestCard = -1;
-  long bestD2 = 0x7fffffff;
-  for (int slot = 1; slot < MENU_TOUCH_COUNT; ++slot) {
-    int cardIdx = menuCalSlotToCardIndex(slot);
-    int dx = x - menuTouchX[slot];
-    int dy = y - menuTouchY[slot];
-    long d2 = (long)dx * dx + (long)dy * dy;
-    if (d2 < bestD2) {
-      bestD2 = d2;
-      best = slot;
-      bestCard = cardIdx;
-    }
+  if (pointInRectPad(x, y, titleRect, 8)) {
+    switchToSettings();
+    return;
+  }
+  if (pointInRectPad(x, y, financeRect, 6)) {
+    switchToFinanceHome();
+    return;
+  }
+  if (pointInRectPad(x, y, weatherRect, 6)) {
+    switchToWeather();
+    return;
+  }
+  if (pointInRectPad(x, y, singrehRect, 6)) {
+    switchToSingreh();
+    return;
+  }
+  if (pointInRectPad(x, y, astroRect, 6)) {
+    switchToAstro();
+    return;
+  }
+  if (pointInRectPad(x, y, statusRect, 6)) {
+    switchToStatus();
+    return;
+  }
+  if (pointInRectPad(x, y, reservRect, 6)) {
+    switchToReservatorios();
+    return;
+  }
+}
+
+static void handleSettingsTouch(int x, int y) {
+  if (pointInRectPad(x, y, menuButtonRect(), 6)) {
+    switchToMenu();
+    return;
   }
 
-  if (best >= 0 && bestD2 <= (long)70 * 70) {
-    if (bestCard == 2) switchToFinanceHome();
-    if (bestCard == 3) switchToWeather();
-    if (bestCard == 4) switchToSingreh();
-    if (bestCard == 5) switchToAstro();
-    if (bestCard == 6) switchToStatus();
-    if (bestCard == 7) switchToReservatorios();
+  int w = tft.width();
+  Rect btnPortal = {8, 32, w - 16, 30};
+  Rect btnWifi = {8, 66, w - 16, 30};
+  Rect btnTouch = {8, 100, w - 16, 30};
+  int halfW = (w - 16 - 6) / 2;
+  Rect btnClear = {8, 134, halfW, 30};
+  Rect btnTest = {8 + halfW + 6, 134, halfW, 30};
+
+  if (pointInRectPad(x, y, btnPortal, 6)) {
+    if (gPortalActive)
+      stopConfigPortal();
+    else
+      startConfigPortal();
+    settingsDrawn = false;
+    drawSettingsScreen();
+    return;
+  }
+  if (pointInRectPad(x, y, btnWifi, 6)) {
+    switchToWifi();
+    return;
+  }
+  if (pointInRectPad(x, y, btnTouch, 6)) {
+    touchCalibrateWizard(true);
+    return;
+  }
+  if (pointInRectPad(x, y, btnTest, 6)) {
+    switchToTouchTest();
+    return;
+  }
+  if (pointInRectPad(x, y, btnClear, 6)) {
+    cfgClearWifi();
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(false, true);
+    cfgPrefs.begin("appcfg", false);
+    cfgPrefs.remove("erasewifi");
+    cfgPrefs.end();
+    gTimeSynced = false;
+    settingsDrawn = false;
+    drawSettingsScreen();
     return;
   }
 }
 
 static void handleWeatherTouch(int x, int y) {
-  if (isNearTouchPoint(x, y, menuTouchX[0], menuTouchY[0], 36) || pointInRect(x, y, menuButtonRect())) {
+  if (pointInRectPad(x, y, menuButtonRect(), 6)) {
     switchToMenu();
+    return;
+  }
+}
+
+static void handleTouchTestTouch(int x, int y) {
+  if (pointInRectPad(x, y, menuButtonRect(), 6)) {
+    switchToSettings();
     return;
   }
 }
@@ -3467,6 +5094,8 @@ static void handleTouchInput() {
   if (down && !touchWasDown) {
     touchStartX = tx;
     touchStartY = ty;
+    touchLastX = tx;
+    touchLastY = ty;
     touchStartMs = now;
     touchStartScreen = currentScreen;
     touchTapCandidate = true;
@@ -3474,29 +5103,43 @@ static void handleTouchInput() {
   }
 
   if (down && touchTapCandidate) {
+    touchLastX = tx;
+    touchLastY = ty;
     int dx = (int)tx - (int)touchStartX;
     int dy = (int)ty - (int)touchStartY;
     if ((dx * dx + dy * dy) > (14 * 14)) touchTapCandidate = false;
   }
 
-  if (down && !touchActionLocked && touchTapCandidate && (now - lastTouchEventMs > 120)) {
+  if (down && !touchActionLocked && touchTapCandidate &&
+      (now - touchStartMs >= TOUCH_MIN_PRESS_MS) &&
+      (now - lastTouchEventMs > TOUCH_DEBOUNCE_MS)) {
     touchActionLocked = true;
     lastTouchEventMs = now;
 
     if (touchStartScreen == SCREEN_MENU) {
-      handleMenuTouch((int)touchStartX, (int)touchStartY);
+      handleMenuTouch((int)touchLastX, (int)touchLastY);
     } else if (touchStartScreen == SCREEN_FINANCE) {
-      handleHomeTouch((int)touchStartX, (int)touchStartY);
+      handleHomeTouch((int)touchLastX, (int)touchLastY);
+    } else if (touchStartScreen == SCREEN_SETTINGS) {
+      handleSettingsTouch((int)touchLastX, (int)touchLastY);
+    } else if (touchStartScreen == SCREEN_WIFI) {
+      handleWifiTouch((int)touchLastX, (int)touchLastY);
+    } else if (touchStartScreen == SCREEN_WIFIPASS) {
+      handleWifiPassTouch((int)touchLastX, (int)touchLastY);
+    } else if (touchStartScreen == SCREEN_TOUCHCAL) {
+      // Ignora: calibração do touch tem seu próprio loop bloqueante.
+    } else if (touchStartScreen == SCREEN_TOUCHTEST) {
+      handleTouchTestTouch((int)touchLastX, (int)touchLastY);
     } else if (touchStartScreen == SCREEN_WEATHER) {
-      handleWeatherTouch((int)touchStartX, (int)touchStartY);
+      handleWeatherTouch((int)touchLastX, (int)touchLastY);
     } else if (touchStartScreen == SCREEN_SINGREH) {
-      handleSingrehTouch((int)touchStartX, (int)touchStartY);
+      handleSingrehTouch((int)touchLastX, (int)touchLastY);
     } else if (touchStartScreen == SCREEN_ASTRO) {
-      handleAstroTouch((int)touchStartX, (int)touchStartY);
+      handleAstroTouch((int)touchLastX, (int)touchLastY);
     } else if (touchStartScreen == SCREEN_STATUS) {
-      handleStatusTouch((int)touchStartX, (int)touchStartY);
+      handleStatusTouch((int)touchLastX, (int)touchLastY);
     } else if (touchStartScreen == SCREEN_RESERVATORIOS) {
-      handleReservTouch((int)touchStartX, (int)touchStartY);
+      handleReservTouch((int)touchLastX, (int)touchLastY);
     } else if (touchStartScreen == SCREEN_CHART) {
       switchToFinanceHome();
     }
@@ -3532,6 +5175,22 @@ void setup() {
   tft.init();
   tft.setRotation(1);
   tft.invertDisplay(true);
+
+  cfgLoadFromNvs();
+  // Força recalibração se o usuário mantiver o dedo pressionado durante o boot.
+  bool forceTouchCal = false;
+  {
+    int hits = 0, samples = 0;
+    uint32_t t0 = millis();
+    while (millis() - t0 < 900) {
+      uint16_t rx = 0, ry = 0;
+      if (touchReadRaw(rx, ry)) hits++;
+      samples++;
+      delay(60);
+    }
+    if (samples > 0 && hits >= (samples * 3) / 4) forceTouchCal = true;
+  }
+  touchCalibrateWizard(forceTouchCal);
 
   for (int i = 0; i < CHART_COUNT; ++i) {
     gSeriesCount[i] = 0;
@@ -3628,9 +5287,23 @@ void setup() {
 }
 
 void loop() {
+  portalLoop();
+  if (gPendingRestartMs && (millis() > gPendingRestartMs)) {
+    delay(30);
+    ESP.restart();
+  }
+  if (currentScreen == SCREEN_SETTINGS && !settingsDrawn) drawSettingsScreen();
+  if (currentScreen == SCREEN_TOUCHTEST && !touchTestDrawn) drawTouchTestScreen();
+  if (currentScreen == SCREEN_WIFIPASS && !wifiPassDrawn) drawWifiPassScreen();
+
   handleTouchInput();
+  wifiLoop();
 
   uint32_t now = millis();
+  if (currentScreen == SCREEN_TOUCHTEST && (now - lastTouchTestRenderMs >= 90)) {
+    renderTouchTestDynamic();
+    lastTouchTestRenderMs = now;
+  }
   if (currentScreen == SCREEN_FINANCE && now - lastUiRenderMs >= UI_REFRESH_MS) {
     renderValuesOnly();
     lastUiRenderMs = now;
@@ -3658,4 +5331,3 @@ void loop() {
 
   delay(10);
 }
-
