@@ -5,6 +5,8 @@
 #include <TFT_eSPI.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <time.h>
 
 TFT_eSPI tft;
@@ -31,6 +33,12 @@ static const uint32_t UI_REFRESH_MS = 500;
 static const uint32_t WEATHER_FETCH_INTERVAL_MS = 900000;  // 15 min
 static const uint32_t WEATHER_RETRY_FAIL_MS = 20000;       // 20 s on error
 static const uint32_t TIME_SYNC_RETRY_MS = 60000;
+static const uint32_t SINGREH_FETCH_INTERVAL_MS = 600000;  // 10 min
+static const uint32_t SINGREH_RETRY_FAIL_MS = 60000;       // 1 min on error
+static const uint32_t ASTRO_FETCH_INTERVAL_MS = 21600000;  // 6 h
+static const uint32_t ASTRO_RETRY_FAIL_MS = 300000;        // 5 min on error
+static const uint32_t RES_FETCH_INTERVAL_MS = 1800000;     // 30 min
+static const uint32_t RES_RETRY_FAIL_MS = 300000;          // 5 min on error
 
 // --- Theme: Matrix ---
 static const uint16_t COLOR_BG = TFT_BLACK;
@@ -43,7 +51,16 @@ static const uint16_t COLOR_WEATHER_TEXT = COLOR_TEXT;
 static const uint16_t COLOR_WEATHER_DIM = COLOR_TEXT_DIM;
 static const uint16_t COLOR_WEATHER_BORDER = COLOR_BORDER;
 
-enum ScreenMode { SCREEN_MENU = 0, SCREEN_FINANCE = 1, SCREEN_CHART = 2, SCREEN_WEATHER = 3 };
+enum ScreenMode {
+  SCREEN_MENU = 0,
+  SCREEN_FINANCE = 1,
+  SCREEN_CHART = 2,
+  SCREEN_WEATHER = 3,
+  SCREEN_SINGREH = 4,
+  SCREEN_ASTRO = 5,
+  SCREEN_STATUS = 6,
+  SCREEN_RESERVATORIOS = 7
+};
 enum ChartAsset {
   CHART_BTC_USD = 0,
   CHART_BTC_BRL,
@@ -96,6 +113,130 @@ struct WeatherData {
   char lastError[64];
 };
 
+struct SingrehData {
+  bool valid;
+  char stationCode[12];
+  char stationName[40];
+  char stationCityUf[28];
+  char riverName[36];
+  float levelM;
+  float deltaLevelM;
+  float flowM3s;
+  float rain24hMm;
+  float rain7dMm;
+  int trend;  // -1 down, 0 stable, +1 up
+  char lastDataTime[20];
+  uint32_t lastSuccessMs;
+  char source[24];
+  char lastError[96];
+  float levelHist[48];
+  int levelHistCount;
+};
+
+struct AstroData {
+  bool valid;
+  char sunrise[6];
+  char sunset[6];
+  char dayLength[9];
+  char civilBegin[6];
+  char civilEnd[6];
+  char nautBegin[6];
+  char nautEnd[6];
+  char astroBegin[6];
+  char astroEnd[6];
+  char moonPhase[16];
+  int moonIllumPct;
+  float moonAgeDays;
+  char planetStatus[5][14];  // Mercury, Venus, Mars, Jupiter, Saturn
+  char eventDate[5][12];
+  char eventTitle[5][28];
+  int eventCount;
+  uint32_t lastSuccessMs;
+  char source[24];
+  char lastError[96];
+};
+
+enum ApiEndpointId {
+  API_AWESOME = 0,
+  API_BINANCE,
+  API_YAHOO,
+  API_OPEN_METEO,
+  API_WTTR,
+  API_SINGREH,
+  API_SUNRISE,
+  API_VISIBLE_PLANETS,
+  API_ONS,
+  API_OTHER,
+  API_COUNT
+};
+
+struct ApiMetric {
+  uint32_t lastLatencyMs;
+  int lastHttpCode;
+  uint32_t lastOkMs;
+  uint32_t lastErrMs;
+  uint32_t okCount;
+  uint32_t failCount;
+  char lastErrMsg[48];
+};
+
+struct SystemMetrics {
+  wl_status_t wifiStatus;
+  int32_t rssi;
+  char ssid[33];
+  char ip[16];
+  char gw[16];
+  char dns[16];
+  char mac[18];
+  uint32_t freeHeap;
+  uint32_t minFreeHeap;
+  uint32_t heapSize;
+  uint32_t largestBlock;
+  uint32_t psramSize;
+  uint32_t psramFree;
+  uint32_t flashSize;
+  uint32_t sketchSize;
+  uint32_t cpuMhz;
+  float cpuTempC;
+  bool tempSupported;
+  uint32_t bootCount;
+  char resetReason[24];
+  uint32_t bootMs;
+};
+
+struct TrendBuffer {
+  float points[16];
+  int count;
+};
+
+struct ReservatorioItem {
+  char id[10];
+  char nome[24];
+  char municipio[20];
+  char bacia[20];
+  bool valid;
+  float volumeUtilPct;
+  float nivelM;
+  char metricLabel[12];
+  int trend;       // -1,0,+1
+  float delta;
+  char lastDate[11];
+  uint32_t lastSuccessMs;
+  char source[10];
+  char supplyStatus[16];
+  char supplyNote[60];
+  TrendBuffer trendBuf;
+};
+
+enum FailureSource {
+  FAIL_NONE = 0,
+  FAIL_WIFI,
+  FAIL_DNS,
+  FAIL_HTTP,
+  FAIL_PARSE,
+  FAIL_TIMEOUT
+};
+
 static ScreenMode currentScreen = SCREEN_MENU;
 static ChartAsset currentChartAsset = CHART_BTC_USD;
 
@@ -104,11 +245,38 @@ static float gSeries[CHART_COUNT][24];
 static int gSeriesCount[CHART_COUNT];
 static String gStatus = "Inicializando";
 static WeatherData gWeather = {};
+static SingrehData gSingreh = {};
+static AstroData gAstro = {};
+static SystemMetrics gSys = {};
+static ReservatorioItem gReserv[8];
+static int gReservCount = 0;
+static uint32_t gReservLastOkMs = 0;
+static char gReservLastErr[96] = "";
+static ApiMetric gApiMetrics[API_COUNT];
+static FailureSource gLastFailureSource = FAIL_NONE;
+static char gLastFailureDetail[80] = "";
+static uint32_t gLastFailureMs = 0;
+static uint32_t gLastAnyApiOkMs = 0;
 
 static portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t gDataTaskHandle = nullptr;
 static bool gTimeSynced = false;
 static uint32_t gLastTimeSyncTryMs = 0;
+static volatile bool gSingrehForceRefresh = false;
+static volatile bool gSingrehStrictSelect = false;
+static int gSingrehPreferredIndex = 0;
+
+static const char *SINGREH_GO_STATIONS[] = {
+    "60642000",  // CAPTACAO JOAO LEITE (GOIANIA)
+    "25090000",  // FAZENDA PACIENCIA - RIO VERMELHO (GOIAS)
+    "25100000",  // BALNEARIO CACHOEIRA GRANDE - RIO VERMELHO (GOIAS)
+    "20096000",  // PONTE DA DELEGACIA - RIO DAS ALMAS (PIRENOPOLIS)
+    "20100000",  // JARAGUA - RIO DAS ALMAS
+    "01749015",  // UHE ITUMBIARA PIRACANJUBA
+    "20920080"   // UHE SERRA DA MESA BARRAMENTO
+};
+static const int SINGREH_GO_STATION_COUNT =
+    (int)(sizeof(SINGREH_GO_STATIONS) / sizeof(SINGREH_GO_STATIONS[0]));
 
 // touch state
 static bool touchWasDown = false;
@@ -124,6 +292,10 @@ static ScreenMode touchStartScreen = SCREEN_MENU;
 static bool menuDrawn = false;
 static bool financeLayoutDrawn = false;
 static bool weatherLayoutDrawn = false;
+static bool singrehLayoutDrawn = false;
+static bool astroLayoutDrawn = false;
+static bool statusLayoutDrawn = false;
+static bool reservLayoutDrawn = false;
 static uint32_t lastUiRenderMs = 0;
 static int lastHeaderWifiState = -1;
 static bool financeCacheValid = false;
@@ -140,6 +312,39 @@ static String lastWeatherMetric[6];
 static String lastWeatherLine1 = "";
 static String lastWeatherLine2 = "";
 static int lastWeatherIconCode = -1;
+static String lastSingrehHeaderClock = "";
+static String lastSingrehHero1 = "";
+static String lastSingrehHero2 = "";
+static String lastSingrehHero3 = "";
+static String lastSingrehMetric[6];
+static String lastSingrehFooter = "";
+static String lastAstroClock = "";
+static String lastAstroMoon1 = "";
+static String lastAstroMoon2 = "";
+static String lastAstroSun = "";
+static String lastAstroTw1 = "";
+static String lastAstroTw2 = "";
+static String lastAstroTw3 = "";
+static String lastAstroPlanet[5];
+static String lastAstroEvent[5];
+static String lastAstroFooter = "";
+static String lastStatusHeader = "";
+static String lastStatusUptime = "";
+static String lastStatusWifi = "";
+static String lastStatusMem = "";
+static String lastStatusSys = "";
+static String lastStatusStorage = "";
+static String lastStatusApi[5];
+static String lastStatusFooter = "";
+static String lastStatusLine8 = "";
+static String lastStatusLine9 = "";
+static String lastStatusLine10 = "";
+static String lastStatusFail = "";
+static String lastReservHeader = "";
+static String lastReservHero = "";
+static String lastReservLine[8];
+static String lastReservLine2[8];
+static String lastReservFooter = "";
 
 // touch calibration persisted
 static const ChartAsset CALIBRATION_ORDER[CHART_COUNT] = {
@@ -156,6 +361,12 @@ static int menuTouchX[MENU_TOUCH_COUNT];
 static int menuTouchY[MENU_TOUCH_COUNT];
 static bool menuCalActive = false;
 static int menuCalIndex = 0;
+static const int SINGREH_TOUCH_COUNT = 2;  // MENU, PROX
+static int singrehTouchX[SINGREH_TOUCH_COUNT];
+static int singrehTouchY[SINGREH_TOUCH_COUNT];
+static bool singrehCalActive = false;
+static int singrehCalIndex = 0;
+static bool forceSingrehCalOnNextOpen = false;
 
 static int menuCalSlotToCardIndex(int slot) {
   if (slot <= 0) return 0;  // MENU
@@ -170,6 +381,114 @@ static bool fetchWttrPayload(String &payload, String &errOut);
 // -------- utils --------
 static bool pointInRect(int x, int y, const Rect &r) {
   return (x >= r.x && x <= (r.x + r.w) && y >= r.y && y <= (r.y + r.h));
+}
+
+static const char *failureSourceName(FailureSource s) {
+  switch (s) {
+    case FAIL_WIFI:
+      return "WIFI";
+    case FAIL_DNS:
+      return "DNS";
+    case FAIL_HTTP:
+      return "HTTP";
+    case FAIL_PARSE:
+      return "PARSE";
+    case FAIL_TIMEOUT:
+      return "TIMEOUT";
+    default:
+      return "NONE";
+  }
+}
+
+static const char *resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:
+      return "POWERON";
+    case ESP_RST_SW:
+      return "SW";
+    case ESP_RST_PANIC:
+      return "PANIC";
+    case ESP_RST_INT_WDT:
+      return "INT_WDT";
+    case ESP_RST_TASK_WDT:
+      return "TASK_WDT";
+    case ESP_RST_WDT:
+      return "WDT";
+    case ESP_RST_DEEPSLEEP:
+      return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:
+      return "BROWNOUT";
+    default:
+      return "OTHER";
+  }
+}
+
+static ApiEndpointId endpointFromUrl(const String &url) {
+  if (url.indexOf("awesomeapi") >= 0) return API_AWESOME;
+  if (url.indexOf("binance.com") >= 0) return API_BINANCE;
+  if (url.indexOf("finance.yahoo.com") >= 0) return API_YAHOO;
+  if (url.indexOf("open-meteo.com") >= 0) return API_OPEN_METEO;
+  if (url.indexOf("wttr.in") >= 0) return API_WTTR;
+  if (url.indexOf("ana.gov.br") >= 0) return API_SINGREH;
+  if (url.indexOf("sunrise-sunset.org") >= 0) return API_SUNRISE;
+  if (url.indexOf("visibleplanets.dev") >= 0) return API_VISIBLE_PLANETS;
+  if (url.indexOf("ons-aws-prod-opendata") >= 0) return API_ONS;
+  return API_OTHER;
+}
+
+static const char *endpointShortName(ApiEndpointId id) {
+  switch (id) {
+    case API_AWESOME:
+      return "FX";
+    case API_BINANCE:
+      return "BTC";
+    case API_YAHOO:
+      return "YF";
+    case API_OPEN_METEO:
+      return "WEA";
+    case API_WTTR:
+      return "WTTR";
+    case API_SINGREH:
+      return "SING";
+    case API_SUNRISE:
+      return "SUN";
+    case API_VISIBLE_PLANETS:
+      return "PLAN";
+    case API_ONS:
+      return "ONS";
+    default:
+      return "OTH";
+  }
+}
+
+static void recordFailure(FailureSource src, const String &detail) {
+  portENTER_CRITICAL(&gMux);
+  gLastFailureSource = src;
+  gLastFailureMs = millis();
+  strncpy(gLastFailureDetail, detail.c_str(), sizeof(gLastFailureDetail) - 1);
+  gLastFailureDetail[sizeof(gLastFailureDetail) - 1] = '\0';
+  portEXIT_CRITICAL(&gMux);
+}
+
+static void recordApiResult(ApiEndpointId id, int httpCode, uint32_t latencyMs, bool ok,
+                            const String &errMsg) {
+  if (id < 0 || id >= API_COUNT) id = API_OTHER;
+  portENTER_CRITICAL(&gMux);
+  ApiMetric &m = gApiMetrics[(int)id];
+  m.lastLatencyMs = latencyMs;
+  m.lastHttpCode = httpCode;
+  if (ok) {
+    m.lastOkMs = millis();
+    gLastAnyApiOkMs = m.lastOkMs;
+    m.okCount++;
+    m.lastErrMsg[0] = '\0';
+  } else {
+    m.lastErrMs = millis();
+    m.failCount++;
+    strncpy(m.lastErrMsg, errMsg.c_str(), sizeof(m.lastErrMsg) - 1);
+    m.lastErrMsg[sizeof(m.lastErrMsg) - 1] = '\0';
+  }
+  portEXIT_CRITICAL(&gMux);
 }
 
 static String fmt2(float v) { return isnan(v) ? "--" : String(v, 2); }
@@ -235,6 +554,52 @@ static WeatherData readWeatherSnapshot() {
   return snap;
 }
 
+static SingrehData readSingrehSnapshot() {
+  SingrehData snap;
+  portENTER_CRITICAL(&gMux);
+  snap = gSingreh;
+  portEXIT_CRITICAL(&gMux);
+  return snap;
+}
+
+static AstroData readAstroSnapshot() {
+  AstroData snap;
+  portENTER_CRITICAL(&gMux);
+  snap = gAstro;
+  portEXIT_CRITICAL(&gMux);
+  return snap;
+}
+
+static SystemMetrics readSystemSnapshot() {
+  SystemMetrics snap;
+  portENTER_CRITICAL(&gMux);
+  snap = gSys;
+  portEXIT_CRITICAL(&gMux);
+  return snap;
+}
+
+static ApiMetric readApiMetric(ApiEndpointId id) {
+  ApiMetric snap = {};
+  if (id < 0 || id >= API_COUNT) return snap;
+  portENTER_CRITICAL(&gMux);
+  snap = gApiMetrics[(int)id];
+  portEXIT_CRITICAL(&gMux);
+  return snap;
+}
+
+static void readReservSnapshot(ReservatorioItem *outArr, int &outCount, uint32_t &outLastOk, String &outErr) {
+  outCount = 0;
+  outLastOk = 0;
+  outErr = "";
+  portENTER_CRITICAL(&gMux);
+  outCount = gReservCount;
+  if (outCount > 8) outCount = 8;
+  for (int i = 0; i < outCount; ++i) outArr[i] = gReserv[i];
+  outLastOk = gReservLastOkMs;
+  outErr = String(gReservLastErr);
+  portEXIT_CRITICAL(&gMux);
+}
+
 static const char *weekdayPt(int wday) {
   static const char *names[] = {"Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sab"};
   if (wday < 0 || wday > 6) return "---";
@@ -276,6 +641,38 @@ static void parseAmPmTo24(const char *in, char out[6]) {
   if (pm && h < 12) h += 12;
   if (!pm && h == 12) h = 0;
   snprintf(out, 6, "%02d:%02d", h, m);
+}
+
+static float parseXmlFloat(String s) {
+  s.trim();
+  if (s.length() == 0) return NAN;
+  s.replace(",", ".");
+  return s.toFloat();
+}
+
+static String extractXmlTagValue(const String &src, const char *tag, int from = 0) {
+  String openTag = "<" + String(tag) + ">";
+  String closeTag = "</" + String(tag) + ">";
+  int p1 = src.indexOf(openTag, from);
+  if (p1 < 0) return "";
+  p1 += openTag.length();
+  int p2 = src.indexOf(closeTag, p1);
+  if (p2 < 0) return "";
+  return src.substring(p1, p2);
+}
+
+static time_t parseDataHoraAna(const String &dt) {
+  // formato esperado: YYYY-MM-DD HH:MM:SS
+  if (dt.length() < 19) return 0;
+  struct tm t = {};
+  t.tm_year = dt.substring(0, 4).toInt() - 1900;
+  t.tm_mon = dt.substring(5, 7).toInt() - 1;
+  t.tm_mday = dt.substring(8, 10).toInt();
+  t.tm_hour = dt.substring(11, 13).toInt();
+  t.tm_min = dt.substring(14, 16).toInt();
+  t.tm_sec = dt.substring(17, 19).toInt();
+  t.tm_isdst = -1;
+  return mktime(&t);
 }
 
 static const char *weatherCodePt(int code) {
@@ -322,6 +719,87 @@ static void calcMoonPhaseNow(time_t nowLocal, char outPhase[16], int &outIllumPc
   }
 }
 
+static float calcMoonAgeDays(time_t nowLocal) {
+  const double synodic = 29.53058867;
+  double jd = 2440587.5 + ((double)nowLocal / 86400.0);
+  double days = jd - 2451550.1;
+  double age = fmod(days, synodic);
+  if (age < 0) age += synodic;
+  return (float)age;
+}
+
+static void isoToHHMM(const String &iso, char out[6]) {
+  if (iso.length() < 16) {
+    strcpy(out, "--:--");
+    return;
+  }
+  out[0] = iso[11];
+  out[1] = iso[12];
+  out[2] = ':';
+  out[3] = iso[14];
+  out[4] = iso[15];
+  out[5] = '\0';
+}
+
+static void formatDayLength(uint32_t sec, char out[9]) {
+  uint32_t h = sec / 3600UL;
+  uint32_t m = (sec % 3600UL) / 60UL;
+  uint32_t s = sec % 60UL;
+  snprintf(out, 9, "%02lu:%02lu:%02lu", (unsigned long)h, (unsigned long)m, (unsigned long)s);
+}
+
+static const char *planetStatusFromAltAz(float alt, float az, bool aboveHorizon) {
+  if (aboveHorizon && alt >= 5.0f) return "VIS AGORA";
+  if (alt >= -12.0f && az >= 60.0f && az <= 120.0f) return "AMANHECER";
+  if (alt >= -12.0f && az >= 240.0f && az <= 300.0f) return "ENTARDECER";
+  return "OFF";
+}
+
+static void loadAstroEventsFallback(char outEvents[5][28], char outDates[5][12], int &outCount) {
+  struct EventRow {
+    const char *date;
+    const char *title;
+  };
+  static const EventRow rows[] = {
+      {"28/02", "Mercurio maior elong."},
+      {"14/03", "Eclipse lunar total"},
+      {"22/04", "Pico Liridas"},
+      {"12/08", "Pico Perseidas"},
+      {"21/10", "Pico Orionidas"},
+      {"05/11", "Superlua"},
+      {"13/12", "Pico Geminidas"}};
+
+  struct tm ti;
+  if (!getLocalTime(&ti, 20)) {
+    outCount = 0;
+    return;
+  }
+  int mdNow = (ti.tm_mon + 1) * 100 + ti.tm_mday;
+
+  outCount = 0;
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]) && outCount < 5; ++i) {
+    int m = 0, d = 0;
+    if (sscanf(rows[i].date, "%d/%d", &d, &m) != 2) continue;
+    int md = m * 100 + d;
+    if (md < mdNow) continue;
+    strncpy(outDates[outCount], rows[i].date, 11);
+    outDates[outCount][11] = '\0';
+    strncpy(outEvents[outCount], rows[i].title, 27);
+    outEvents[outCount][27] = '\0';
+    outCount++;
+  }
+
+  if (outCount == 0) {
+    for (int i = 0; i < 5 && i < (int)(sizeof(rows) / sizeof(rows[0])); ++i) {
+      strncpy(outDates[i], rows[i].date, 11);
+      outDates[i][11] = '\0';
+      strncpy(outEvents[i], rows[i].title, 27);
+      outEvents[i][27] = '\0';
+    }
+    outCount = 5;
+  }
+}
+
 static bool fetchMoonWttr(char outPhase[16], int &outIllumPct, String &errOut) {
   String payload;
   if (!fetchWttrPayload(payload, errOut)) {
@@ -332,6 +810,7 @@ static bool fetchMoonWttr(char outPhase[16], int &outIllumPct, String &errOut) {
   JsonDocument doc;
   if (deserializeJson(doc, payload)) {
     errOut = "MOON parse";
+    recordFailure(FAIL_PARSE, "MOON parse");
     return false;
   }
 
@@ -431,6 +910,13 @@ static void saveCalibrationToNvs() {
     prefs.putInt(kx.c_str(), menuTouchX[i]);
     prefs.putInt(ky.c_str(), menuTouchY[i]);
   }
+  prefs.putBool("sing_valid", true);
+  for (int i = 0; i < SINGREH_TOUCH_COUNT; ++i) {
+    String kx = "sx" + String(i);
+    String ky = "sy" + String(i);
+    prefs.putInt(kx.c_str(), singrehTouchX[i]);
+    prefs.putInt(ky.c_str(), singrehTouchY[i]);
+  }
   prefs.end();
 }
 
@@ -466,6 +952,21 @@ static bool loadCalibrationFromNvs() {
       }
       menuTouchX[i] = x;
       menuTouchY[i] = y;
+    }
+  }
+  bool singValid = prefs.getBool("sing_valid", false);
+  if (singValid) {
+    for (int i = 0; i < SINGREH_TOUCH_COUNT; ++i) {
+      String kx = "sx" + String(i);
+      String ky = "sy" + String(i);
+      int x = prefs.getInt(kx.c_str(), -1);
+      int y = prefs.getInt(ky.c_str(), -1);
+      if (x < 0 || y < 0) {
+        singValid = false;
+        break;
+      }
+      singrehTouchX[i] = x;
+      singrehTouchY[i] = y;
     }
   }
   prefs.end();
@@ -506,6 +1007,7 @@ static void connectWifi() {
   if (now - lastTry < WIFI_RETRY_INTERVAL_MS) return;
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  recordFailure(FAIL_WIFI, "reconectando");
   lastTry = now;
 }
 
@@ -522,52 +1024,74 @@ static void ensureTimeSynced() {
 }
 
 static bool httpGet(const String &url, String &payload, String &errOut) {
+  ApiEndpointId ep = endpointFromUrl(url);
+  uint32_t t0 = millis();
   WiFiClientSecure client;
   client.setInsecure();
 
   HTTPClient http;
   if (!http.begin(client, url)) {
     errOut = "HTTP begin falhou";
+    uint32_t dt = millis() - t0;
+    recordApiResult(ep, -1, dt, false, errOut);
+    recordFailure(FAIL_DNS, String(endpointShortName(ep)) + " begin");
     return false;
   }
 
   http.setUserAgent("ESP32-TFT-Market/solid-1.0");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(5000);
+  http.setTimeout(ep == API_SINGREH ? 12000 : 5000);
   http.addHeader("Accept", "application/json");
 
   int code = http.GET();
   if (code != 200) {
     errOut = "HTTP " + String(code);
+    uint32_t dt = millis() - t0;
+    recordApiResult(ep, code, dt, false, errOut);
+    recordFailure(code == -11 ? FAIL_TIMEOUT : FAIL_HTTP,
+                  String(endpointShortName(ep)) + " " + errOut);
     http.end();
     return false;
   }
 
   payload = http.getString();
+  uint32_t dt = millis() - t0;
+  recordApiResult(ep, code, dt, true, "");
   http.end();
   return true;
 }
 
 static bool httpGetPlain(const String &url, String &payload, String &errOut) {
+  ApiEndpointId ep = endpointFromUrl(url);
+  uint32_t t0 = millis();
   HTTPClient http;
   if (!http.begin(url)) {
     errOut = "HTTP begin falhou";
+    uint32_t dt = millis() - t0;
+    recordApiResult(ep, -1, dt, false, errOut);
+    recordFailure(FAIL_DNS, String(endpointShortName(ep)) + " begin");
     return false;
   }
 
   http.setUserAgent("ESP32-TFT-Market/solid-1.0");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(5000);
+  http.setTimeout(ep == API_SINGREH ? 12000 : 5000);
   http.addHeader("Accept", "application/json");
 
   int code = http.GET();
   if (code != 200) {
     errOut = "HTTP " + String(code);
+    uint32_t dt = millis() - t0;
+    recordApiResult(ep, code, dt, false, errOut);
+    recordFailure(code == -11 ? FAIL_TIMEOUT : FAIL_HTTP,
+                  String(endpointShortName(ep)) + " " + errOut);
     http.end();
     return false;
   }
 
   payload = http.getString();
+  uint32_t dt = millis() - t0;
+  recordApiResult(ep, code, dt, true, "");
   http.end();
   return true;
 }
@@ -582,6 +1106,366 @@ static bool fetchWttrPayload(String &payload, String &errOut) {
       }
     }
   }
+  return true;
+}
+
+static bool fetchAstronomyData(AstroData &out, String &errOut) {
+  if (WiFi.status() != WL_CONNECTED) {
+    errOut = "ASTRO: sem WiFi";
+    return false;
+  }
+
+  // 1) Sol + crepusculos (fonte principal).
+  String sunPayload;
+  String sunErr;
+  String sunUrl =
+      "https://api.sunrise-sunset.org/json?lat=-16.6869&lng=-49.2648&date=today&formatted=0&tzid=America/Sao_Paulo";
+  if (!httpGet(sunUrl, sunPayload, sunErr)) {
+    errOut = "ASTRO sun: " + sunErr;
+    return false;
+  }
+
+  JsonDocument sunDoc;
+  if (deserializeJson(sunDoc, sunPayload)) {
+    errOut = "ASTRO sun parse";
+    recordFailure(FAIL_PARSE, "SUN parse");
+    return false;
+  }
+  if (String((const char *)(sunDoc["status"] | "")) != "OK") {
+    errOut = "ASTRO sun status";
+    return false;
+  }
+
+  JsonObject rs = sunDoc["results"];
+  if (rs.isNull()) {
+    errOut = "ASTRO sun campos";
+    return false;
+  }
+
+  memset(&out, 0, sizeof(out));
+  out.valid = true;
+  isoToHHMM(String((const char *)(rs["sunrise"] | "")), out.sunrise);
+  isoToHHMM(String((const char *)(rs["sunset"] | "")), out.sunset);
+  isoToHHMM(String((const char *)(rs["civil_twilight_begin"] | "")), out.civilBegin);
+  isoToHHMM(String((const char *)(rs["civil_twilight_end"] | "")), out.civilEnd);
+  isoToHHMM(String((const char *)(rs["nautical_twilight_begin"] | "")), out.nautBegin);
+  isoToHHMM(String((const char *)(rs["nautical_twilight_end"] | "")), out.nautEnd);
+  isoToHHMM(String((const char *)(rs["astronomical_twilight_begin"] | "")), out.astroBegin);
+  isoToHHMM(String((const char *)(rs["astronomical_twilight_end"] | "")), out.astroEnd);
+  uint32_t daySec = rs["day_length"] | 0;
+  formatDayLength(daySec, out.dayLength);
+
+  // 2) Lua (fase + iluminacao) por calculo local (robusto sem chave).
+  if (isClockValid()) {
+    time_t nowLocal = time(nullptr);
+    calcMoonPhaseNow(nowLocal, out.moonPhase, out.moonIllumPct);
+    out.moonAgeDays = calcMoonAgeDays(nowLocal);
+  } else {
+    strcpy(out.moonPhase, "--");
+    out.moonIllumPct = -1;
+    out.moonAgeDays = NAN;
+  }
+
+  // 3) Planetas visiveis (status simplificado).
+  const char *planetNames[5] = {"Mercury", "Venus", "Mars", "Jupiter", "Saturn"};
+  for (int i = 0; i < 5; ++i) {
+    strcpy(out.planetStatus[i], "OFF");
+  }
+
+  String vpPayload;
+  String vpErr;
+  String vpUrl =
+      "https://api.visibleplanets.dev/v3?latitude=-16.6869&longitude=-49.2648&aboveHorizon=false";
+  if (httpGet(vpUrl, vpPayload, vpErr)) {
+    JsonDocument vpDoc;
+    if (!deserializeJson(vpDoc, vpPayload)) {
+      JsonArray arr = vpDoc["data"].as<JsonArray>();
+      for (JsonObject obj : arr) {
+        const char *name = obj["name"] | "";
+        float alt = obj["altitude"] | NAN;
+        float az = obj["azimuth"] | NAN;
+        bool above = obj["aboveHorizon"] | false;
+        for (int i = 0; i < 5; ++i) {
+          if (strcmp(name, planetNames[i]) == 0) {
+            strncpy(out.planetStatus[i], planetStatusFromAltAz(alt, az, above), 13);
+            out.planetStatus[i][13] = '\0';
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // 4) Eventos (fallback local curado anual).
+  loadAstroEventsFallback(out.eventTitle, out.eventDate, out.eventCount);
+
+  out.lastSuccessMs = millis();
+  strncpy(out.source, "Sunrise+VisibleP", sizeof(out.source) - 1);
+  out.source[sizeof(out.source) - 1] = '\0';
+  out.lastError[0] = '\0';
+  return true;
+}
+
+static bool fetchEventsData(AstroData &out, String &errOut) {
+  (void)errOut;
+  loadAstroEventsFallback(out.eventTitle, out.eventDate, out.eventCount);
+  return true;
+}
+
+static void updateWifiMetrics(SystemMetrics &s) {
+  s.wifiStatus = WiFi.status();
+  s.rssi = (s.wifiStatus == WL_CONNECTED) ? WiFi.RSSI() : -127;
+  String ssid = WiFi.SSID();
+  String ip = WiFi.localIP().toString();
+  String gw = WiFi.gatewayIP().toString();
+  String dns = WiFi.dnsIP().toString();
+  String mac = WiFi.macAddress();
+  strncpy(s.ssid, ssid.c_str(), sizeof(s.ssid) - 1);
+  strncpy(s.ip, ip.c_str(), sizeof(s.ip) - 1);
+  strncpy(s.gw, gw.c_str(), sizeof(s.gw) - 1);
+  strncpy(s.dns, dns.c_str(), sizeof(s.dns) - 1);
+  strncpy(s.mac, mac.c_str(), sizeof(s.mac) - 1);
+  s.ssid[sizeof(s.ssid) - 1] = '\0';
+  s.ip[sizeof(s.ip) - 1] = '\0';
+  s.gw[sizeof(s.gw) - 1] = '\0';
+  s.dns[sizeof(s.dns) - 1] = '\0';
+  s.mac[sizeof(s.mac) - 1] = '\0';
+}
+
+static void collectSystemMetrics() {
+  SystemMetrics next = {};
+  next.bootMs = millis();
+  next.freeHeap = ESP.getFreeHeap();
+  next.minFreeHeap = ESP.getMinFreeHeap();
+  next.heapSize = ESP.getHeapSize();
+  next.largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  next.psramSize = ESP.getPsramSize();
+  next.psramFree = ESP.getFreePsram();
+  next.flashSize = ESP.getFlashChipSize();
+  next.sketchSize = ESP.getSketchSize();
+  next.cpuMhz = ESP.getCpuFreqMHz();
+#if defined(CONFIG_IDF_TARGET_ESP32)
+  next.cpuTempC = temperatureRead();
+  next.tempSupported = true;
+#else
+  next.cpuTempC = NAN;
+  next.tempSupported = false;
+#endif
+  updateWifiMetrics(next);
+
+  portENTER_CRITICAL(&gMux);
+  next.bootCount = gSys.bootCount;
+  strncpy(next.resetReason, gSys.resetReason, sizeof(next.resetReason) - 1);
+  next.resetReason[sizeof(next.resetReason) - 1] = '\0';
+  gSys = next;
+  portEXIT_CRITICAL(&gMux);
+}
+
+static const char *RES_IDS[] = {
+    "TOSMES",  // Serra da Mesa
+    "PRITUM",  // Itumbiara
+    "PRSSIM",  // Sao Simao
+    "PNUCB4",  // Corumba-4
+    "PNUCB3",  // Corumba-3
+    "COCORU",  // Corumba
+    "PNUSBL",  // Batalha
+    "PRCDOU"   // C. Dourada
+};
+static const char *RES_NAMES[] = {"SERRA MESA", "ITUMBIARA", "SAO SIMAO", "CORUMBA 4",
+                                  "CORUMBA 3", "CORUMBA", "BATALHA", "C. DOURADA"};
+static const int RES_TARGET_COUNT = (int)(sizeof(RES_IDS) / sizeof(RES_IDS[0]));
+
+static int findReservIndexById(const char *id) {
+  for (int i = 0; i < RES_TARGET_COUNT; ++i) {
+    if (strcmp(RES_IDS[i], id) == 0) return i;
+  }
+  return -1;
+}
+
+static void trendPush(TrendBuffer &tb, float v) {
+  if (isnan(v)) return;
+  if (tb.count < 16) {
+    tb.points[tb.count++] = v;
+    return;
+  }
+  for (int i = 1; i < 16; ++i) tb.points[i - 1] = tb.points[i];
+  tb.points[15] = v;
+}
+
+static void updateReservatorioTrend(ReservatorioItem &it) {
+  if (it.trendBuf.count < 2) {
+    it.trend = 0;
+    it.delta = 0.0f;
+    return;
+  }
+  int n = it.trendBuf.count;
+  int look = (n >= 5) ? 5 : n;
+  float oldV = it.trendBuf.points[n - look];
+  float newV = it.trendBuf.points[n - 1];
+  it.delta = newV - oldV;
+  if (it.delta > 0.2f)
+    it.trend = 1;
+  else if (it.delta < -0.2f)
+    it.trend = -1;
+  else
+    it.trend = 0;
+}
+
+static bool parseReservatoriosPayloadLine(char *line, ReservatorioItem *items, int itemCount) {
+  // CSV fields we need:
+  // 5=id_reservatorio, 6=nom_reservatorio, 8=din_instante, 9=nivel, 11=volumeUtil
+  char *fields[32];
+  int nf = 0;
+  char *tok = strtok(line, ";");
+  while (tok && nf < 32) {
+    fields[nf++] = tok;
+    tok = strtok(nullptr, ";");
+  }
+  if (nf < 12) return false;
+  int idx = findReservIndexById(fields[5]);
+  if (idx < 0 || idx >= itemCount) return false;
+
+  ReservatorioItem &it = items[idx];
+  it.valid = true;
+  strncpy(it.id, fields[5], sizeof(it.id) - 1);
+  it.id[sizeof(it.id) - 1] = '\0';
+  if (fields[6] && fields[6][0]) {
+    strncpy(it.nome, fields[6], sizeof(it.nome) - 1);
+    it.nome[sizeof(it.nome) - 1] = '\0';
+  }
+  if (fields[8] && strlen(fields[8]) >= 10) {
+    strncpy(it.lastDate, fields[8], 10);
+    it.lastDate[10] = '\0';
+  }
+  float nivel = String(fields[9]).toFloat();
+  float vol = String(fields[11]).toFloat();
+  if (vol > 0.0f) {
+    it.volumeUtilPct = vol;
+    strcpy(it.metricLabel, "Vol util");
+    trendPush(it.trendBuf, vol);
+    if (vol >= 60.0f) {
+      strcpy(it.supplyStatus, "OK");
+      strcpy(it.supplyNote, "situacao regular");
+    } else if (vol >= 30.0f) {
+      strcpy(it.supplyStatus, "ATENCAO");
+      strcpy(it.supplyNote, "monitorar volume util");
+    } else {
+      strcpy(it.supplyStatus, "CRITICO");
+      strcpy(it.supplyNote, "baixo volume util");
+    }
+  } else {
+    it.nivelM = nivel;
+    strcpy(it.metricLabel, "Nivel");
+    trendPush(it.trendBuf, nivel);
+    strcpy(it.supplyStatus, "SEM PUBLICO");
+    strcpy(it.supplyNote, "sem status publico");
+  }
+  strncpy(it.source, "ONS", sizeof(it.source) - 1);
+  it.source[sizeof(it.source) - 1] = '\0';
+  it.lastSuccessMs = millis();
+  updateReservatorioTrend(it);
+  return true;
+}
+
+static bool fetchReservatoriosData(String &errOut) {
+  if (WiFi.status() != WL_CONNECTED) {
+    errOut = "RES: sem WiFi";
+    recordFailure(FAIL_WIFI, "RES sem WiFi");
+    return false;
+  }
+
+  auto tryFetchYear = [&](int year, ReservatorioItem *tmp, String &localErr) -> bool {
+    String url =
+        "https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/dados_hidrologicos_di/"
+        "DADOS_HIDROLOGICOS_RES_" +
+        String(year) + ".csv";
+
+    uint32_t t0 = millis();
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    if (!http.begin(client, url)) {
+      localErr = "RES begin";
+      recordApiResult(API_ONS, -1, millis() - t0, false, localErr);
+      recordFailure(FAIL_DNS, "RES begin");
+      return false;
+    }
+    http.setUserAgent("ESP32-Reservatorios/1.0");
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setTimeout(15000);
+    int code = http.GET();
+    if (code != 200) {
+      localErr = "RES HTTP " + String(code) + " y" + String(year);
+      recordApiResult(API_ONS, code, millis() - t0, false, localErr);
+      recordFailure(code == -11 ? FAIL_TIMEOUT : FAIL_HTTP, localErr);
+      http.end();
+      return false;
+    }
+
+    WiFiClient *stream = http.getStreamPtr();
+    String line;
+    bool firstLine = true;
+    while (http.connected() && (stream->available() || stream->connected())) {
+      line = stream->readStringUntil('\n');
+      if (line.length() == 0) continue;
+      line.trim();
+      if (line.length() == 0) continue;
+      if (firstLine) {
+        firstLine = false;
+        continue;  // header
+      }
+      if (line.length() > 510) continue;
+      char buf[512];
+      line.toCharArray(buf, sizeof(buf));
+      parseReservatoriosPayloadLine(buf, tmp, RES_TARGET_COUNT);
+    }
+    http.end();
+    recordApiResult(API_ONS, 200, millis() - t0, true, "");
+    return true;
+  };
+
+  ReservatorioItem tmp[8] = {};
+  for (int i = 0; i < RES_TARGET_COUNT; ++i) {
+    strncpy(tmp[i].id, RES_IDS[i], sizeof(tmp[i].id) - 1);
+    strncpy(tmp[i].nome, RES_NAMES[i], sizeof(tmp[i].nome) - 1);
+    strcpy(tmp[i].metricLabel, "Vol util");
+    strcpy(tmp[i].source, "ONS");
+    strcpy(tmp[i].supplyStatus, "SEM PUBLICO");
+    strcpy(tmp[i].supplyNote, "sem status publico");
+  }
+
+  struct tm ti;
+  int year = 2026;
+  if (getLocalTime(&ti, 20)) year = ti.tm_year + 1900;
+  String tryErr1, tryErr2;
+  bool got = tryFetchYear(year, tmp, tryErr1);
+  if (!got) got = tryFetchYear(year - 1, tmp, tryErr2);
+  if (!got) {
+    errOut = tryErr2.length() ? tryErr2 : tryErr1;
+    return false;
+  }
+
+  bool anyValid = false;
+  for (int i = 0; i < RES_TARGET_COUNT; ++i) {
+    if (tmp[i].valid) {
+      anyValid = true;
+      break;
+    }
+  }
+  if (!anyValid) {
+    errOut = "RES sem dados";
+    recordFailure(FAIL_PARSE, errOut);
+    return false;
+  }
+
+  portENTER_CRITICAL(&gMux);
+  gReservCount = RES_TARGET_COUNT;
+  for (int i = 0; i < RES_TARGET_COUNT; ++i) {
+    gReserv[i] = tmp[i];
+  }
+  gReservLastOkMs = millis();
+  gReservLastErr[0] = '\0';
+  portEXIT_CRITICAL(&gMux);
   return true;
 }
 
@@ -611,6 +1495,7 @@ static bool fetchFxAndBtc(float &outUsdBrl, float &outBtcUsd, String &errOut) {
     JsonDocument doc;
     if (deserializeJson(doc, payload)) {
       errOut = "FX parse";
+      recordFailure(FAIL_PARSE, "FX parse");
       return false;
     }
     const char *bid = doc["USDBRL"]["bid"] | "";
@@ -630,6 +1515,7 @@ static bool fetchFxAndBtc(float &outUsdBrl, float &outBtcUsd, String &errOut) {
     JsonDocument doc;
     if (deserializeJson(doc, payload)) {
       errOut = "BTC parse";
+      recordFailure(FAIL_PARSE, "BTC parse");
       return false;
     }
     const char *px = doc["price"] | "";
@@ -654,6 +1540,7 @@ static bool fetchIndices(float &outIbov, float &outSp500, float &outVix, float &
   JsonDocument doc;
   if (deserializeJson(doc, payload)) {
     errOut = "IDX parse";
+    recordFailure(FAIL_PARSE, "IDX parse");
     return false;
   }
 
@@ -710,6 +1597,7 @@ static bool fetchWeatherGoiania(WeatherData &out, String &errOut) {
   JsonDocument doc;
   if (deserializeJson(doc, payload)) {
     errOut = "WEA parse";
+    recordFailure(FAIL_PARSE, "WEA parse");
     return false;
   }
 
@@ -802,6 +1690,7 @@ static bool fetchWeatherWttrGoiania(WeatherData &out, String &errOut) {
   JsonDocument doc;
   if (deserializeJson(doc, payload)) {
     errOut = "WTTR parse";
+    recordFailure(FAIL_PARSE, "WTTR parse");
     return false;
   }
 
@@ -863,6 +1752,182 @@ static bool fetchWeatherWttrGoiania(WeatherData &out, String &errOut) {
   return true;
 }
 
+static bool fetchSingrehStationMeta(const char *stationCode, SingrehData &out, String &errOut) {
+  String url =
+      "https://www.ana.gov.br/telemetria1ws/ServiceANA.asmx/HidroInventario?codEstDE=" +
+      String(stationCode) + "&codEstATE=" + String(stationCode) +
+      "&tpEst=&nmEst=&nmRio=&codSubBacia=&codBacia=&nmMunicipio=&nmEstado=&sgResp=&sgOper=&telemetrica=";
+  String payload;
+  if (!httpGet(url, payload, errOut)) {
+    errOut = "SINGREH meta: " + errOut;
+    return false;
+  }
+  String name = extractXmlTagValue(payload, "Nome");
+  String city = extractXmlTagValue(payload, "nmMunicipio");
+  String state = extractXmlTagValue(payload, "nmEstado");
+  String river = extractXmlTagValue(payload, "RioNome");
+
+  if (name.length() == 0) name = "Estacao " + String(stationCode);
+  if (city.length() == 0) city = "GO";
+  if (state.length() == 0) state = "GO";
+  if (river.length() == 0) river = "Rio N/D";
+
+  strncpy(out.stationCode, stationCode, sizeof(out.stationCode) - 1);
+  strncpy(out.stationName, name.c_str(), sizeof(out.stationName) - 1);
+  String cityUf = city + "-" + state.substring(0, 2);
+  strncpy(out.stationCityUf, cityUf.c_str(), sizeof(out.stationCityUf) - 1);
+  strncpy(out.riverName, river.c_str(), sizeof(out.riverName) - 1);
+  return true;
+}
+
+static bool fetchSingrehSeriesForStation(const char *stationCode, SingrehData &out, String &errOut) {
+  if (WiFi.status() != WL_CONNECTED) {
+    errOut = "SINGREH: sem WiFi";
+    return false;
+  }
+
+  struct tm ti;
+  if (!getLocalTime(&ti, 1000)) {
+    errOut = "SINGREH: sem hora NTP";
+    return false;
+  }
+
+  time_t now = mktime(&ti);
+  time_t start = now - (72 * 3600);  // 72h
+  struct tm tStart = *localtime(&start);
+  struct tm tNow = *localtime(&now);
+  char ds[16], de[16];
+  strftime(ds, sizeof(ds), "%d/%m/%Y", &tStart);
+  strftime(de, sizeof(de), "%d/%m/%Y", &tNow);
+
+  String url =
+      "https://www.ana.gov.br/telemetria1ws/ServiceANA.asmx/DadosHidrometeorologicosGerais?codEstacao=" +
+      String(stationCode) + "&dataInicio=" + String(ds) + "&dataFim=" + String(de);
+  String payload;
+  if (!httpGet(url, payload, errOut)) {
+    errOut = "SINGREH dados: " + errOut;
+    return false;
+  }
+  if (payload.indexOf("<Error>") >= 0) {
+    String msg = extractXmlTagValue(payload, "Error");
+    errOut = "SINGREH dados: " + (msg.length() ? msg : String("sem dados"));
+    return false;
+  }
+
+  float levelSamples[128];
+  int levelCount = 0;
+  float flowLast = NAN;
+  float rain24 = 0.0f;
+  float rain72 = 0.0f;
+  String latestTime = "";
+
+  int pos = 0;
+  const String startTag = "<DadosHidrometereologicos";
+  const String endTag = "</DadosHidrometereologicos>";
+  while (true) {
+    int a = payload.indexOf(startTag, pos);
+    if (a < 0) break;
+    int b = payload.indexOf('>', a);
+    if (b < 0) break;
+    int c = payload.indexOf(endTag, b);
+    if (c < 0) break;
+    String row = payload.substring(b + 1, c);
+    pos = c + endTag.length();
+
+    String dt = extractXmlTagValue(row, "DataHora");
+    float level = parseXmlFloat(extractXmlTagValue(row, "NivelFinal"));
+    if (isnan(level) || level <= -90.0f) level = parseXmlFloat(extractXmlTagValue(row, "NivelSensor"));
+    float flow = parseXmlFloat(extractXmlTagValue(row, "VazaoFinal"));
+    float rain = parseXmlFloat(extractXmlTagValue(row, "ChuvaFinal"));
+    if (isnan(rain)) rain = parseXmlFloat(extractXmlTagValue(row, "ChuvaAcumAdotada"));
+    if (isnan(rain) || rain < 0) rain = 0.0f;
+
+    time_t tRow = parseDataHoraAna(dt);
+    if (tRow > 0) {
+      if ((now - tRow) <= (24 * 3600)) rain24 += rain;
+      if ((now - tRow) <= (72 * 3600)) rain72 += rain;
+    }
+
+    if (!isnan(level) && level > -90.0f) {
+      if (levelCount < 128) levelSamples[levelCount++] = level / 100.0f;  // cm -> m
+      if (latestTime.length() == 0 && dt.length() > 0) latestTime = dt;
+      if (!isnan(flow) && flow > 0.0f && isnan(flowLast)) flowLast = flow;
+    }
+  }
+
+  if (levelCount < 2) {
+    errOut = "SINGREH: sem serie valida";
+    return false;
+  }
+
+  // dados chegam do mais novo para o mais antigo.
+  out.levelM = levelSamples[0];
+  out.deltaLevelM = levelSamples[0] - levelSamples[1];
+  out.flowM3s = flowLast;
+  out.rain24hMm = rain24;
+  out.rain7dMm = rain72;
+  out.levelHistCount = (levelCount > 48) ? 48 : levelCount;
+  for (int i = 0; i < out.levelHistCount; ++i) {
+    out.levelHist[i] = levelSamples[out.levelHistCount - 1 - i];
+  }
+
+  int look = (out.levelHistCount >= 8) ? 8 : out.levelHistCount;
+  float d = out.levelHist[out.levelHistCount - 1] - out.levelHist[out.levelHistCount - look];
+  if (d > 0.03f)
+    out.trend = 1;
+  else if (d < -0.03f)
+    out.trend = -1;
+  else
+    out.trend = 0;
+
+  strncpy(out.lastDataTime, latestTime.c_str(), sizeof(out.lastDataTime) - 1);
+  strncpy(out.source, "ANA TelemetriaWS", sizeof(out.source) - 1);
+  out.valid = true;
+  out.lastSuccessMs = millis();
+  out.lastError[0] = '\0';
+  return true;
+}
+
+static bool fetchSingrehData(SingrehData &out, String &errOut, bool strictSelect) {
+  const int n = SINGREH_GO_STATION_COUNT;
+  if (gSingrehPreferredIndex < 0 || gSingrehPreferredIndex >= n) gSingrehPreferredIndex = 0;
+
+  if (strictSelect) {
+    int i = gSingrehPreferredIndex;
+    SingrehData candidate = {};
+    String e;
+    fetchSingrehStationMeta(SINGREH_GO_STATIONS[i], candidate, e);
+    if (fetchSingrehSeriesForStation(SINGREH_GO_STATIONS[i], candidate, e)) {
+      out = candidate;
+      return true;
+    }
+    candidate.valid = false;
+    candidate.lastSuccessMs = 0;
+    if (candidate.stationCode[0] == '\0') {
+      strncpy(candidate.stationCode, SINGREH_GO_STATIONS[i], sizeof(candidate.stationCode) - 1);
+      strncpy(candidate.stationName, "Estacao sem dado", sizeof(candidate.stationName) - 1);
+      strncpy(candidate.stationCityUf, "GO", sizeof(candidate.stationCityUf) - 1);
+    }
+    strncpy(candidate.source, "ANA TelemetriaWS", sizeof(candidate.source) - 1);
+    strncpy(candidate.lastError, e.c_str(), sizeof(candidate.lastError) - 1);
+    out = candidate;
+    return true;
+  }
+
+  for (int k = 0; k < n; ++k) {
+    int i = (gSingrehPreferredIndex + k) % n;
+    SingrehData candidate = {};
+    String e;
+    if (!fetchSingrehStationMeta(SINGREH_GO_STATIONS[i], candidate, e)) continue;
+    if (!fetchSingrehSeriesForStation(SINGREH_GO_STATIONS[i], candidate, e)) continue;
+    out = candidate;
+    gSingrehPreferredIndex = i;  // fixa no codigo que retornou dado
+    return true;
+  }
+  errOut = "SINGREH: nenhuma estacao GO com dados";
+  return false;
+}
+
 static bool fetchBtc24hSeries(const char *symbol, float *outArr, int &outCount, String &errOut) {
   String payload;
   String url =
@@ -875,6 +1940,7 @@ static bool fetchBtc24hSeries(const char *symbol, float *outArr, int &outCount, 
   JsonDocument doc;
   if (deserializeJson(doc, payload)) {
     errOut = String(symbol) + ": parse";
+    recordFailure(FAIL_PARSE, String(symbol) + " parse");
     return false;
   }
 
@@ -1016,7 +2082,14 @@ static void dataTask(void *param) {
   uint32_t lastFetch = millis() - FETCH_INTERVAL_MS;
   uint32_t lastHist = millis() - HISTORY_FETCH_INTERVAL_MS;
   uint32_t lastWeather = millis() - WEATHER_FETCH_INTERVAL_MS;
+  uint32_t lastSingreh = millis() - SINGREH_FETCH_INTERVAL_MS;
+  uint32_t lastAstro = millis() - ASTRO_FETCH_INTERVAL_MS;
+  uint32_t lastReserv = millis() - RES_FETCH_INTERVAL_MS;
+  uint32_t lastSys = 0;
   uint32_t weatherBackoffMs = 3000;  // first tries happen quickly after boot
+  uint32_t singrehBackoffMs = 5000;
+  uint32_t astroBackoffMs = 4000;
+  uint32_t reservBackoffMs = 8000;
 
   for (;;) {
     uint32_t now = millis();
@@ -1027,6 +2100,10 @@ static void dataTask(void *param) {
       fetchMarketData();
       lastFetch = now;
     }
+    if (now - lastSys >= 10000) {
+      collectSystemMetrics();
+      lastSys = now;
+    }
     if (now - lastHist >= HISTORY_FETCH_INTERVAL_MS) {
       refresh24hSeries();
       lastHist = now;
@@ -1035,15 +2112,6 @@ static void dataTask(void *param) {
       WeatherData next = {};
       String wErr;
       if (fetchWeatherGoiania(next, wErr) || fetchWeatherWttrGoiania(next, wErr)) {
-        // Prioriza fase da lua da API (mais confiável que cálculo local).
-        char moonPhase[16] = {0};
-        int moonIllum = -1;
-        String moonErr;
-        if (fetchMoonWttr(moonPhase, moonIllum, moonErr)) {
-          strncpy(next.moonPhase, moonPhase, sizeof(next.moonPhase) - 1);
-          next.moonPhase[sizeof(next.moonPhase) - 1] = '\0';
-          next.moonIllumPct = moonIllum;
-        }
         portENTER_CRITICAL(&gMux);
         gWeather = next;
         portEXIT_CRITICAL(&gMux);
@@ -1056,6 +2124,63 @@ static void dataTask(void *param) {
         weatherBackoffMs = WEATHER_RETRY_FAIL_MS;
       }
       lastWeather = now;
+    }
+    if ((now - lastSingreh >= singrehBackoffMs) || gSingrehForceRefresh) {
+      bool strictSelect = gSingrehStrictSelect;
+      gSingrehForceRefresh = false;
+      gSingrehStrictSelect = false;
+      SingrehData next = {};
+      String sErr;
+      if (fetchSingrehData(next, sErr, strictSelect)) {
+        portENTER_CRITICAL(&gMux);
+        gSingreh = next;
+        portEXIT_CRITICAL(&gMux);
+        singrehBackoffMs = next.valid ? SINGREH_FETCH_INTERVAL_MS : SINGREH_RETRY_FAIL_MS;
+      } else {
+        portENTER_CRITICAL(&gMux);
+        if (sErr.length()) {
+          strncpy(gSingreh.lastError, sErr.c_str(), sizeof(gSingreh.lastError) - 1);
+          gSingreh.lastError[sizeof(gSingreh.lastError) - 1] = '\0';
+        }
+        portEXIT_CRITICAL(&gMux);
+        singrehBackoffMs = SINGREH_RETRY_FAIL_MS;
+      }
+      lastSingreh = now;
+    }
+    if (now - lastAstro >= astroBackoffMs) {
+      AstroData next = {};
+      String aErr;
+      if (fetchAstronomyData(next, aErr)) {
+        fetchEventsData(next, aErr);
+        portENTER_CRITICAL(&gMux);
+        gAstro = next;
+        portEXIT_CRITICAL(&gMux);
+        astroBackoffMs = ASTRO_FETCH_INTERVAL_MS;
+      } else {
+        portENTER_CRITICAL(&gMux);
+        if (aErr.length()) {
+          strncpy(gAstro.lastError, aErr.c_str(), sizeof(gAstro.lastError) - 1);
+          gAstro.lastError[sizeof(gAstro.lastError) - 1] = '\0';
+        }
+        portEXIT_CRITICAL(&gMux);
+        astroBackoffMs = ASTRO_RETRY_FAIL_MS;
+      }
+      lastAstro = now;
+    }
+    if (now - lastReserv >= reservBackoffMs) {
+      String rErr;
+      if (fetchReservatoriosData(rErr)) {
+        reservBackoffMs = RES_FETCH_INTERVAL_MS;
+      } else {
+        portENTER_CRITICAL(&gMux);
+        if (rErr.length()) {
+          strncpy(gReservLastErr, rErr.c_str(), sizeof(gReservLastErr) - 1);
+          gReservLastErr[sizeof(gReservLastErr) - 1] = '\0';
+        }
+        portEXIT_CRITICAL(&gMux);
+        reservBackoffMs = RES_RETRY_FAIL_MS;
+      }
+      lastReserv = now;
     }
     vTaskDelay(pdMS_TO_TICKS(50));
   }
@@ -1082,6 +2207,8 @@ static Rect dashboardCardRectByIndex(int idx1to7) {
 }
 
 static Rect menuButtonRect() { return {0, 0, 46, 24}; }
+static Rect singrehNextButtonRect() { return {tft.width() - 82, 0, 82, 24}; }
+static Rect singrehMenuHitRect() { return {0, 0, 88, 28}; }
 
 static Rect menuTargetRectByIndex(int idx0to7) {
   if (idx0to7 == 0) return menuButtonRect();
@@ -1122,6 +2249,26 @@ static void drawMenuScreen() {
       int w3 = tft.textWidth("Clima");
       tft.setCursor(r.x + (r.w - w3) / 2, r.y + (r.h - 16) / 2);
       tft.print("Clima");
+    } else if (i == 4) {
+      tft.setTextSize(2);
+      int w4 = tft.textWidth("SINGREH");
+      tft.setCursor(r.x + (r.w - w4) / 2, r.y + (r.h - 16) / 2);
+      tft.print("SINGREH");
+    } else if (i == 5) {
+      tft.setTextSize(2);
+      int w5 = tft.textWidth("ASTRO");
+      tft.setCursor(r.x + (r.w - w5) / 2, r.y + (r.h - 16) / 2);
+      tft.print("ASTRO");
+    } else if (i == 6) {
+      tft.setTextSize(2);
+      int w6 = tft.textWidth("STATUS");
+      tft.setCursor(r.x + (r.w - w6) / 2, r.y + (r.h - 16) / 2);
+      tft.print("STATUS");
+    } else if (i == 7) {
+      tft.setTextSize(2);
+      int w7 = tft.textWidth("RESERV");
+      tft.setCursor(r.x + (r.w - w7) / 2, r.y + (r.h - 16) / 2);
+      tft.print("RESERV");
     } else {
       tft.setTextSize(3);
       tft.setCursor(r.x + (r.w / 2 - 6), r.y + 16);
@@ -1291,6 +2438,7 @@ static void drawWeatherLayout() {
 
   Rect hero = {8, 28, tft.width() - 16, 48};
   tft.drawRoundRect(hero.x, hero.y, hero.w, hero.h, 8, COLOR_WEATHER_BORDER);
+  tft.drawFastVLine(tft.width() - 64, 34, 36, COLOR_WEATHER_BORDER);
 
   Rect g1 = {8, 80, (tft.width() - 22) / 2, 36};
   Rect g2 = {g1.x + g1.w + 6, 80, g1.w, 36};
@@ -1335,19 +2483,19 @@ static void renderWeatherDynamic() {
 
   // Hero (incremental redraw)
   drawIfChanged(lastWeatherHeroTemp, isnan(w.tempC) ? "--.- C" : String(w.tempC, 1) + " C", 14, 34,
-                tft.width() - 72, 16, 2, COLOR_WEATHER_TEXT);
-  drawIfChanged(lastWeatherHeroCond, w.condition[0] ? String(w.condition) : String("--"), 14, 55,
-                tft.width() - 72, 10, 1, COLOR_WEATHER_DIM);
+                tft.width() - 86, 16, 2, COLOR_WEATHER_TEXT);
+  drawIfChanged(lastWeatherHeroCond, w.condition[0] ? String(w.condition) : String("--"), 14, 54,
+                tft.width() - 86, 10, 1, COLOR_WEATHER_DIM);
   drawIfChanged(lastWeatherHeroFeels,
-                String("Sens ") + (isnan(w.feelsC) ? "--.-" : String(w.feelsC, 1)) + " C", 14, 66,
-                tft.width() - 72, 10, 1, COLOR_WEATHER_DIM);
+                String("Sens ") + (isnan(w.feelsC) ? "--.-" : String(w.feelsC, 1)) + " C", 14, 64,
+                tft.width() - 86, 10, 1, COLOR_WEATHER_DIM);
 
   int iconCode = 3;
   if (strcmp(w.condition, "Ceu limpo") == 0 || strcmp(w.condition, "Pred. limpo") == 0) iconCode = 0;
   if (strstr(w.condition, "chuva") != nullptr || strstr(w.condition, "Pancadas") != nullptr) iconCode = 80;
   if (iconCode != lastWeatherIconCode) {
-    tft.fillRect(tft.width() - 58, 34, 34, 32, COLOR_BG);
-    drawWeatherIcon(tft.width() - 40, 50, iconCode);
+    tft.fillRect(tft.width() - 62, 34, 30, 36, COLOR_BG);
+    drawWeatherIcon(tft.width() - 47, 50, iconCode);
     lastWeatherIconCode = iconCode;
   }
 
@@ -1388,18 +2536,29 @@ static void renderWeatherDynamic() {
   }
   drawIfChanged(lastWeatherLine1, line1, 14, 208, tft.width() - 28, 9, 1, COLOR_WEATHER_DIM);
 
+  String moonPhase = (w.moonPhase[0] ? String(w.moonPhase) : String(""));
+  int moonIllum = w.moonIllumPct;
+  if ((moonPhase.length() == 0 || moonPhase == "--" || moonIllum < 0) && isClockValid()) {
+    char phaseTmp[16] = {0};
+    int illumTmp = -1;
+    calcMoonPhaseNow(time(nullptr), phaseTmp, illumTmp);
+    moonPhase = String(phaseTmp);
+    moonIllum = illumTmp;
+  }
+  if (moonPhase.length() == 0) moonPhase = "N/D";
+
   String line2 = "Sol ";
   line2 += (w.sunrise[0] ? String(w.sunrise) : String("--:--"));
   line2 += "/";
   line2 += (w.sunset[0] ? String(w.sunset) : String("--:--"));
   line2 += "  Lua ";
-  line2 += (w.moonPhase[0] ? String(w.moonPhase) : String("--"));
+  line2 += moonPhase;
   line2 += " ";
-  if (w.moonIllumPct >= 0) {
-    line2 += String(w.moonIllumPct);
+  if (moonIllum >= 0) {
+    line2 += String(moonIllum);
     line2 += "%";
   } else {
-    line2 += "--";
+    line2 += "N/D";
   }
   drawIfChanged(lastWeatherLine2, line2, 14, 218, tft.width() - 28, 9, 1, COLOR_WEATHER_DIM);
 
@@ -1420,6 +2579,493 @@ static void renderWeatherDynamic() {
     tft.print(footer);
     lastWeatherFooter = footer;
   }
+}
+
+static const uint16_t COLOR_SING_TEXT = COLOR_TEXT;
+static const uint16_t COLOR_SING_DIM = COLOR_TEXT_DIM;
+static const uint16_t COLOR_SING_BORDER = COLOR_BORDER;
+
+static void drawSingrehLayout() {
+  if (singrehLayoutDrawn) return;
+  tft.fillScreen(COLOR_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_SING_TEXT, COLOR_BG);
+  tft.setCursor(6, 8);
+  tft.print("MENU");
+  tft.setCursor(52, 8);
+  tft.print("SINGREH - GO");
+  tft.setTextColor(COLOR_SING_TEXT, COLOR_BG);
+  tft.setCursor(tft.width() - 34, 8);
+  tft.print("PROX");
+
+  tft.drawRoundRect(8, 28, tft.width() - 16, 56, 8, COLOR_SING_BORDER);   // hero
+  tft.drawRoundRect(8, 88, tft.width() - 16, 56, 8, COLOR_SING_BORDER);    // sparkline
+
+  int cw = (tft.width() - 22) / 2;
+  tft.drawRoundRect(8, 148, cw, 36, 7, COLOR_SING_BORDER);
+  tft.drawRoundRect(8 + cw + 6, 148, cw, 36, 7, COLOR_SING_BORDER);
+  tft.drawRoundRect(8, 188, cw, 36, 7, COLOR_SING_BORDER);
+  tft.drawRoundRect(8 + cw + 6, 188, cw, 36, 7, COLOR_SING_BORDER);
+
+  tft.fillRect(0, 230, tft.width(), 10, COLOR_BG);
+  singrehLayoutDrawn = true;
+}
+
+static void drawSingrehSparkline(const SingrehData &s) {
+  int x = 12, y = 102, w = tft.width() - 24, h = 34;
+  tft.fillRect(x, y, w, h, COLOR_BG);
+  tft.drawRect(x, y, w, h, COLOR_SING_BORDER);
+  if (s.levelHistCount < 2) {
+    tft.setTextColor(COLOR_SING_DIM, COLOR_BG);
+    tft.setCursor(x + 4, y + 12);
+    tft.print("Sem tendencia");
+    return;
+  }
+  float lo = 1e9f, hi = -1e9f;
+  for (int i = 0; i < s.levelHistCount; ++i) {
+    float v = s.levelHist[i];
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (hi - lo < 0.01f) {
+    hi += 0.01f;
+    lo -= 0.01f;
+  }
+  int lx = -1, ly = -1;
+  for (int i = 0; i < s.levelHistCount; ++i) {
+    float t = (float)i / (float)(s.levelHistCount - 1);
+    int px = x + 2 + (int)(t * (w - 4));
+    float n = (s.levelHist[i] - lo) / (hi - lo);
+    int py = y + h - 2 - (int)(n * (h - 4));
+    if (lx >= 0) tft.drawLine(lx, ly, px, py, COLOR_SING_TEXT);
+    lx = px;
+    ly = py;
+  }
+}
+
+static void renderSingrehDynamic() {
+  if (currentScreen != SCREEN_SINGREH) return;
+  drawSingrehLayout();
+  SingrehData s = readSingrehSnapshot();
+
+  auto drawIfChanged = [&](String &cache, const String &next, int x, int y, int wpx, int hpx,
+                           uint8_t size, uint16_t fg) {
+    if (cache == next) return;
+    tft.fillRect(x, y, wpx, hpx, COLOR_BG);
+    tft.setTextColor(fg, COLOR_BG);
+    tft.setTextSize(size);
+    tft.setCursor(x, y);
+    tft.print(next);
+    cache = next;
+  };
+
+  struct tm ti;
+  if (getLocalTime(&ti, 20) && ti.tm_sec != lastClockSecond) {
+    lastClockSecond = ti.tm_sec;
+    char clk[32];
+    snprintf(clk, sizeof(clk), "%s %02d/%02d %02d:%02d:%02d", weekdayPt(ti.tm_wday), ti.tm_mday,
+             ti.tm_mon + 1, ti.tm_hour, ti.tm_min, ti.tm_sec);
+    drawIfChanged(lastSingrehHeaderClock, String(clk), 136, 8, 122, 12, 1,
+                  COLOR_SING_DIM);
+  }
+
+  String trend = (s.trend > 0) ? "Subindo ^" : ((s.trend < 0) ? "Descendo v" : "Estavel ->");
+  String hero1 = (s.stationName[0] ? String(s.stationName) : String("Estacao GO"));
+  String hero2 = "Nivel " + (isnan(s.levelM) ? String("--.--") : String(s.levelM, 2)) +
+                 " m  d=" + (isnan(s.deltaLevelM) ? String("--") : String(s.deltaLevelM, 2));
+  String hero3 = trend + "  " + (s.riverName[0] ? String(s.riverName) : String("Rio N/D"));
+  drawIfChanged(lastSingrehHero1, hero1, 12, 34, tft.width() - 20, 10, 1, COLOR_SING_TEXT);
+  drawIfChanged(lastSingrehHero2, hero2, 12, 49, tft.width() - 20, 12, 1, COLOR_SING_TEXT);
+  drawIfChanged(lastSingrehHero3, hero3, 12, 64, tft.width() - 20, 10, 1, COLOR_SING_DIM);
+
+  int cw = (tft.width() - 22) / 2;
+  auto drawMetric = [&](int idx, int x, int y, const char *label, const String &val) {
+    String full = String(label) + "|" + val;
+    if (lastSingrehMetric[idx] == full) return;
+    tft.fillRect(x + 4, y + 4, cw - 8, 28, COLOR_BG);
+    tft.setTextColor(COLOR_SING_DIM, COLOR_BG);
+    tft.setCursor(x + 6, y + 6);
+    tft.print(label);
+    tft.setTextColor(COLOR_SING_TEXT, COLOR_BG);
+    tft.setCursor(x + 6, y + 18);
+    tft.print(val);
+    lastSingrehMetric[idx] = full;
+  };
+
+  drawMetric(0, 8, 148, "Vazao", isnan(s.flowM3s) ? "-- m3/s" : String(s.flowM3s, 1) + " m3/s");
+  drawMetric(1, 8 + cw + 6, 148, "Chuva24h", String(s.rain24hMm, 1) + " mm");
+  drawMetric(2, 8, 188, "Chuva72h", String(s.rain7dMm, 1) + " mm");
+  drawMetric(3, 8 + cw + 6, 188, "Ultima", s.lastDataTime[0] ? String(s.lastDataTime) : String("--"));
+
+  static int lastHistCount = -1;
+  static float lastHistTail = NAN;
+  float tail = (s.levelHistCount > 0) ? s.levelHist[s.levelHistCount - 1] : NAN;
+  if (lastHistCount != s.levelHistCount || tail != lastHistTail) {
+    drawSingrehSparkline(s);
+    lastHistCount = s.levelHistCount;
+    lastHistTail = tail;
+  }
+
+  uint32_t ageMin = (s.lastSuccessMs > 0) ? ((millis() - s.lastSuccessMs) / 60000UL) : 9999;
+  String footer;
+  if (s.valid) {
+    footer = String("WiFi:") + (WiFi.status() == WL_CONNECTED ? "OK" : "OFF") + " | " +
+             (s.source[0] ? String(s.source) : String("SINGREH")) + " | " + String(ageMin) + " min";
+    if (ageMin > 30) footer += " stale";
+  } else {
+    footer = String("WiFi:") + (WiFi.status() == WL_CONNECTED ? "OK" : "OFF") + " | sem dados";
+  }
+  if (strlen(s.lastError) > 0) footer = String("Erro: ") + s.lastError;
+  if (footer != lastSingrehFooter) {
+    tft.fillRect(0, 230, tft.width(), 10, COLOR_BG);
+    tft.setTextColor(COLOR_SING_DIM, COLOR_BG);
+    tft.setCursor(4, 232);
+    tft.print(footer);
+    lastSingrehFooter = footer;
+  }
+
+  if (singrehCalActive) {
+    tft.fillRect(0, 230, tft.width(), 10, COLOR_BG);
+    tft.setTextColor(COLOR_SING_TEXT, COLOR_BG);
+    tft.setCursor(4, 232);
+    if (singrehCalIndex == 0) {
+      tft.print("CAL: toque MENU");
+    } else if (singrehCalIndex == 1) {
+      tft.print("CAL: toque PROX");
+    } else {
+      tft.print("CAL: finalizada");
+    }
+  }
+}
+
+static const uint16_t COLOR_ASTRO_TEXT = COLOR_TEXT;
+static const uint16_t COLOR_ASTRO_DIM = COLOR_TEXT_DIM;
+static const uint16_t COLOR_ASTRO_BORDER = COLOR_BORDER;
+
+static void drawAstroLayout() {
+  if (astroLayoutDrawn) return;
+  tft.fillScreen(COLOR_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_ASTRO_TEXT, COLOR_BG);
+  tft.setCursor(6, 8);
+  tft.print("MENU");
+  tft.setCursor(52, 8);
+  tft.print("Astronomico - Goiania");
+
+  tft.drawRoundRect(8, 28, tft.width() - 16, 40, 8, COLOR_ASTRO_BORDER);    // lua
+  tft.drawRoundRect(8, 72, tft.width() - 16, 24, 7, COLOR_ASTRO_BORDER);     // sol
+  tft.drawRoundRect(8, 100, tft.width() - 16, 44, 7, COLOR_ASTRO_BORDER);    // crepusculos
+  tft.drawRoundRect(8, 148, tft.width() - 16, 36, 7, COLOR_ASTRO_BORDER);    // planetas
+  tft.drawRoundRect(8, 188, tft.width() - 16, 40, 7, COLOR_ASTRO_BORDER);    // eventos
+  tft.fillRect(0, 230, tft.width(), 10, COLOR_BG);
+  astroLayoutDrawn = true;
+}
+
+static void renderAstroDynamic() {
+  if (currentScreen != SCREEN_ASTRO) return;
+  drawAstroLayout();
+  AstroData a = readAstroSnapshot();
+
+  auto drawIfChanged = [&](String &cache, const String &next, int x, int y, int wpx, int hpx,
+                           uint8_t size, uint16_t fg) {
+    if (cache == next) return;
+    tft.fillRect(x, y, wpx, hpx, COLOR_BG);
+    tft.setTextColor(fg, COLOR_BG);
+    tft.setTextSize(size);
+    tft.setCursor(x, y);
+    tft.print(next);
+    cache = next;
+  };
+
+  struct tm ti;
+  if (getLocalTime(&ti, 20) && ti.tm_sec != lastClockSecond) {
+    lastClockSecond = ti.tm_sec;
+    char clk[32];
+    snprintf(clk, sizeof(clk), "%s %02d/%02d %02d:%02d:%02d", weekdayPt(ti.tm_wday), ti.tm_mday,
+             ti.tm_mon + 1, ti.tm_hour, ti.tm_min, ti.tm_sec);
+    drawIfChanged(lastAstroClock, String(clk), 190, 8, 126, 10, 1, COLOR_ASTRO_DIM);
+  }
+
+  String moon1 = String("Lua: ") + (a.moonPhase[0] ? String(a.moonPhase) : String("--"));
+  String moon2 = String("Ilum ") + (a.moonIllumPct >= 0 ? String(a.moonIllumPct) : String(-1)) +
+                 "%  Idade " + (isnan(a.moonAgeDays) ? String("--") : String(a.moonAgeDays, 1)) + "d";
+  if (a.moonIllumPct < 0) moon2 = "Ilum --%  Idade --";
+  drawIfChanged(lastAstroMoon1, moon1, 12, 34, tft.width() - 24, 10, 1, COLOR_ASTRO_TEXT);
+  drawIfChanged(lastAstroMoon2, moon2, 12, 48, tft.width() - 24, 10, 1, COLOR_ASTRO_DIM);
+
+  String sol = String("Sol ") + (a.sunrise[0] ? String(a.sunrise) : String("--:--")) + " / " +
+               (a.sunset[0] ? String(a.sunset) : String("--:--")) + "  Dia " +
+               (a.dayLength[0] ? String(a.dayLength) : String("--:--:--"));
+  drawIfChanged(lastAstroSun, sol, 12, 79, tft.width() - 24, 10, 1, COLOR_ASTRO_TEXT);
+
+  String tw1 = String("Civil ") + (a.civilBegin[0] ? String(a.civilBegin) : String("--:--")) + " - " +
+               (a.civilEnd[0] ? String(a.civilEnd) : String("--:--"));
+  String tw2 = String("Nautico ") + (a.nautBegin[0] ? String(a.nautBegin) : String("--:--")) + " - " +
+               (a.nautEnd[0] ? String(a.nautEnd) : String("--:--"));
+  String tw3 = String("Astron. ") + (a.astroBegin[0] ? String(a.astroBegin) : String("--:--")) + " - " +
+               (a.astroEnd[0] ? String(a.astroEnd) : String("--:--"));
+  drawIfChanged(lastAstroTw1, tw1, 12, 106, tft.width() - 24, 10, 1, COLOR_ASTRO_DIM);
+  drawIfChanged(lastAstroTw2, tw2, 12, 118, tft.width() - 24, 10, 1, COLOR_ASTRO_DIM);
+  drawIfChanged(lastAstroTw3, tw3, 12, 130, tft.width() - 24, 10, 1, COLOR_ASTRO_DIM);
+
+  const char *pName[5] = {"Me", "Ve", "Ma", "Ju", "Sa"};
+  for (int i = 0; i < 5; ++i) {
+    String line = String(pName[i]) + ":" + (a.planetStatus[i][0] ? String(a.planetStatus[i]) : String("OFF"));
+    int x = 12 + (i % 3) * 102;
+    int y = (i < 3) ? 154 : 166;
+    drawIfChanged(lastAstroPlanet[i], line, x, y, 98, 10, 1, COLOR_ASTRO_TEXT);
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    String ev = "--/-- --";
+    if (i < a.eventCount && a.eventDate[i][0] && a.eventTitle[i][0]) {
+      ev = String(a.eventDate[i]) + " " + String(a.eventTitle[i]);
+    }
+    drawIfChanged(lastAstroEvent[i], ev, 12, 194 + i * 10, tft.width() - 24, 10, 1, COLOR_ASTRO_TEXT);
+  }
+
+  uint32_t ageMin = (a.lastSuccessMs > 0) ? ((millis() - a.lastSuccessMs) / 60000UL) : 9999;
+  String footer;
+  if (a.valid) {
+    footer = String("WiFi:") + (WiFi.status() == WL_CONNECTED ? "OK" : "OFF") + " | ASTRO " +
+             String(ageMin) + " min";
+    if (ageMin > 720) footer += " stale";
+  } else {
+    footer = String("WiFi:") + (WiFi.status() == WL_CONNECTED ? "OK" : "OFF") + " | sem dados";
+  }
+  if (strlen(a.lastError) > 0) footer = String("Erro: ") + a.lastError;
+  if (footer != lastAstroFooter) {
+    tft.fillRect(0, 230, tft.width(), 10, COLOR_BG);
+    tft.setTextColor(COLOR_ASTRO_DIM, COLOR_BG);
+    tft.setCursor(4, 232);
+    tft.print(footer);
+    lastAstroFooter = footer;
+  }
+}
+
+static const uint16_t COLOR_STATUS_TEXT = COLOR_TEXT;
+static const uint16_t COLOR_STATUS_DIM = COLOR_TEXT_DIM;
+static const uint16_t COLOR_STATUS_BORDER = COLOR_BORDER;
+
+static String formatUptime(uint32_t ms) {
+  uint32_t s = ms / 1000UL;
+  uint32_t d = s / 86400UL;
+  s %= 86400UL;
+  uint32_t h = s / 3600UL;
+  s %= 3600UL;
+  uint32_t m = s / 60UL;
+  s %= 60UL;
+  char out[24];
+  snprintf(out, sizeof(out), "%lu %02lu:%02lu:%02lu", (unsigned long)d, (unsigned long)h,
+           (unsigned long)m, (unsigned long)s);
+  return String(out);
+}
+
+static int wifiLevelBars(int rssi) {
+  if (rssi >= -55) return 4;
+  if (rssi >= -65) return 3;
+  if (rssi >= -75) return 2;
+  if (rssi >= -85) return 1;
+  return 0;
+}
+
+static void drawStatusScreenFull() {
+  if (statusLayoutDrawn) return;
+  tft.fillScreen(COLOR_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_STATUS_TEXT, COLOR_BG);
+  tft.setCursor(6, 8);
+  tft.print("MENU  STATUS ESP32");
+  tft.drawFastHLine(0, 20, tft.width(), COLOR_STATUS_BORDER);
+  tft.setCursor(4, 112);
+  tft.print("APIs:");
+  tft.drawFastHLine(0, 224, tft.width(), COLOR_STATUS_BORDER);
+  statusLayoutDrawn = true;
+}
+
+static void renderStatusScreenPartial() {
+  if (currentScreen != SCREEN_STATUS) return;
+  drawStatusScreenFull();
+  SystemMetrics s = readSystemSnapshot();
+
+  auto drawIfChanged = [&](String &cache, const String &next, int x, int y, int wpx, int hpx,
+                           uint8_t size, uint16_t fg) {
+    if (cache == next) return;
+    tft.fillRect(x, y, wpx, hpx, COLOR_BG);
+    tft.setTextColor(fg, COLOR_BG);
+    tft.setTextSize(size);
+    tft.setCursor(x, y);
+    tft.print(next);
+    cache = next;
+  };
+
+  int bars = wifiLevelBars(s.rssi);
+  String l1 = String("WIFI  : ") + (s.wifiStatus == WL_CONNECTED ? "OK " : "OFF") + " RSSI " +
+              String(s.rssi) + "dBm [" + String(bars) + "/4]";
+  String l2 = String("SSID  : ") + String(s.ssid);
+  String l3 = String("IP    : ") + String(s.ip) + " GW " + String(s.gw);
+  String l4 = String("DNS   : ") + String(s.dns);
+  String l5 = String("UP    : ") + formatUptime(millis()) + "  BOOT " + String(s.bootCount);
+  String l6 = String("RESET : ") + String(s.resetReason);
+  String l7 = String("HEAP  : ") + String(s.freeHeap / 1024) + "k free  " + String(s.minFreeHeap / 1024) +
+              "k min";
+  String l8 = String("MEM   : ") + String(s.heapSize / 1024) + "k heap  " + String(s.largestBlock / 1024) +
+              "k block";
+  String l9 = String("CPU   : ") + String(s.cpuMhz) + "MHz";
+  if (s.tempSupported) l9 += "  TEMP " + String(s.cpuTempC, 1) + "C";
+  String l10 = String("FLASH : ") + String(s.flashSize / (1024 * 1024)) + "M  SKETCH " +
+               String(s.sketchSize / 1024) + "k";
+  if (s.psramSize > 0) {
+    l10 += "  PSRAM " + String(s.psramFree / 1024) + "/" + String(s.psramSize / 1024) + "k";
+  }
+
+  drawIfChanged(lastStatusHeader, l1, 4, 24, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusWifi, l2, 4, 34, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusMem, l3, 4, 44, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusSys, l4, 4, 54, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusUptime, l5, 4, 64, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusStorage, l6, 4, 74, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusFooter, l7, 4, 84, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusLine8, l8, 4, 94, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusLine9, l9, 4, 104, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  drawIfChanged(lastStatusLine10, l10, 4, 114, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+
+  ApiEndpointId show[5] = {API_AWESOME, API_YAHOO, API_OPEN_METEO, API_SINGREH, API_ONS};
+  for (int i = 0; i < 5; ++i) {
+    ApiMetric m = readApiMetric(show[i]);
+    uint32_t okAge = (m.lastOkMs > 0) ? ((millis() - m.lastOkMs) / 1000UL) : 9999;
+    String line = String(endpointShortName(show[i])) + " L" + String(m.lastLatencyMs) + "ms H" +
+                  String(m.lastHttpCode) + " OK-" + String(okAge) + "s F" + String(m.failCount);
+    drawIfChanged(lastStatusApi[i], line, 4, 124 + i * 10, tft.width() - 8, 9, 1, COLOR_STATUS_TEXT);
+  }
+
+  FailureSource fsrc;
+  char fdet[80];
+  uint32_t fms;
+  uint32_t okMs;
+  portENTER_CRITICAL(&gMux);
+  fsrc = gLastFailureSource;
+  strncpy(fdet, gLastFailureDetail, sizeof(fdet) - 1);
+  fdet[sizeof(fdet) - 1] = '\0';
+  fms = gLastFailureMs;
+  okMs = gLastAnyApiOkMs;
+  portEXIT_CRITICAL(&gMux);
+
+  String footer;
+  bool recovered = (fsrc != FAIL_NONE && okMs > 0 && okMs >= fms);
+  if (fsrc == FAIL_NONE || recovered) {
+    footer = "Falha: nenhuma";
+    if (recovered) footer += " (recuperado)";
+  } else {
+    uint32_t age = (fms > 0) ? ((millis() - fms) / 1000UL) : 0;
+    footer = String("Falha ") + failureSourceName(fsrc) + " " + String(fdet) + " ha " + String(age) + "s";
+  }
+  drawIfChanged(lastStatusFail, footer, 4, 230, tft.width() - 8, 9, 1, COLOR_STATUS_DIM);
+}
+
+static const uint16_t COLOR_RES_TEXT = COLOR_TEXT;
+static const uint16_t COLOR_RES_DIM = COLOR_TEXT_DIM;
+static const uint16_t COLOR_RES_BORDER = COLOR_BORDER;
+
+static const char *trendArrow(int t) {
+  if (t > 0) return "^";
+  if (t < 0) return "v";
+  return "->";
+}
+
+static void drawReservatoriosFull() {
+  if (reservLayoutDrawn) return;
+  tft.fillScreen(COLOR_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_RES_TEXT, COLOR_BG);
+  tft.setCursor(4, 8);
+  tft.print("MENU  RESERVATORIOS-GO");
+  tft.drawFastHLine(0, 20, tft.width(), COLOR_RES_BORDER);
+  tft.drawFastHLine(0, 46, tft.width(), COLOR_RES_BORDER);
+  tft.drawFastHLine(0, 224, tft.width(), COLOR_RES_BORDER);
+  reservLayoutDrawn = true;
+}
+
+static void renderReservatoriosFull() { drawReservatoriosFull(); }
+
+static void renderReservatoriosPartial() {
+  if (currentScreen != SCREEN_RESERVATORIOS) return;
+  drawReservatoriosFull();
+
+  ReservatorioItem items[8];
+  int n = 0;
+  uint32_t okMs = 0;
+  String err;
+  readReservSnapshot(items, n, okMs, err);
+
+  auto drawIfChanged = [&](String &cache, const String &next, int x, int y, int wpx, int hpx,
+                           uint8_t size, uint16_t fg) {
+    if (cache == next) return;
+    tft.fillRect(x, y, wpx, hpx, COLOR_BG);
+    tft.setTextColor(fg, COLOR_BG);
+    tft.setTextSize(size);
+    tft.setCursor(x, y);
+    tft.print(next);
+    cache = next;
+  };
+
+  int ok = 0, warn = 0, crit = 0, c = 0;
+  float sum = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    if (!items[i].valid) continue;
+    float v = (!isnan(items[i].volumeUtilPct) && items[i].volumeUtilPct > 0.0f) ? items[i].volumeUtilPct : NAN;
+    if (isnan(v)) continue;
+    sum += v;
+    c++;
+    if (v >= 60.0f)
+      ok++;
+    else if (v >= 30.0f)
+      warn++;
+    else
+      crit++;
+  }
+  float media = (c > 0) ? (sum / c) : NAN;
+  uint32_t ageMin = (okMs > 0) ? ((millis() - okMs) / 60000UL) : 9999;
+  String hero = String("Media: ") + (isnan(media) ? String("--") : String(media, 1)) +
+                "%  OK:" + String(ok) + " A:" + String(warn) + " C:" + String(crit) +
+                "  upd " + String(ageMin) + "m";
+  drawIfChanged(lastReservHero, hero, 4, 30, tft.width() - 8, 12, 1, COLOR_RES_TEXT);
+
+  int line = 0;
+  for (int i = 0; i < n && line < 8; ++i) {
+    if (!items[i].valid) continue;
+    String metric;
+    if (!isnan(items[i].volumeUtilPct) && items[i].volumeUtilPct > 0.0f)
+      metric = String(items[i].volumeUtilPct, 1) + "%";
+    else if (!isnan(items[i].nivelM) && items[i].nivelM > 0.0f)
+      metric = String(items[i].nivelM, 2) + "m";
+    else
+      metric = "--";
+
+    String s = String(items[i].nome) + " " + metric + " " + trendArrow(items[i].trend) + " d" +
+               String(items[i].delta, 2) + " " + items[i].lastDate;
+    drawIfChanged(lastReservLine[line], s, 4, 52 + line * 20, tft.width() - 8, 9, 1, COLOR_RES_TEXT);
+
+    String s2 = String("  ") + items[i].supplyStatus + " | " + items[i].source;
+    drawIfChanged(lastReservLine2[line], s2, 4, 62 + line * 20, tft.width() - 8, 9, 1, COLOR_RES_DIM);
+    line++;
+  }
+  for (int i = line; i < 8; ++i) {
+    String empty = "";
+    drawIfChanged(lastReservLine[i], empty, 4, 52 + i * 20, tft.width() - 8, 9, 1, COLOR_RES_TEXT);
+    drawIfChanged(lastReservLine2[i], empty, 4, 62 + i * 20, tft.width() - 8, 9, 1, COLOR_RES_DIM);
+  }
+
+  String hdr = String("WiFi:") + (WiFi.status() == WL_CONNECTED ? "OK" : "OFF");
+  drawIfChanged(lastReservHeader, hdr, 220, 8, 96, 10, 1, COLOR_RES_DIM);
+
+  String footer = String("Fonte: ONS/ANA | ");
+  if (err.length()) {
+    footer += err;
+  } else {
+    footer += "ultima falha: nenhuma";
+  }
+  drawIfChanged(lastReservFooter, footer, 4, 230, tft.width() - 8, 9, 1, COLOR_RES_DIM);
 }
 
 static String chartCurrentValueText(ChartAsset a) {
@@ -1545,6 +3191,79 @@ static void switchToWeather() {
   renderWeatherDynamic();
 }
 
+static void switchToSingreh() {
+  currentScreen = SCREEN_SINGREH;
+  singrehLayoutDrawn = false;
+  lastClockSecond = -1;
+  lastSingrehHeaderClock = "";
+  lastSingrehHero1 = "";
+  lastSingrehHero2 = "";
+  lastSingrehHero3 = "";
+  for (int i = 0; i < 6; ++i) lastSingrehMetric[i] = "";
+  lastSingrehFooter = "";
+  if (forceSingrehCalOnNextOpen) {
+    singrehCalActive = true;
+    singrehCalIndex = 0;
+    forceSingrehCalOnNextOpen = false;
+  }
+  drawSingrehLayout();
+  renderSingrehDynamic();
+}
+
+static void switchToAstro() {
+  currentScreen = SCREEN_ASTRO;
+  astroLayoutDrawn = false;
+  lastClockSecond = -1;
+  lastAstroClock = "";
+  lastAstroMoon1 = "";
+  lastAstroMoon2 = "";
+  lastAstroSun = "";
+  lastAstroTw1 = "";
+  lastAstroTw2 = "";
+  lastAstroTw3 = "";
+  for (int i = 0; i < 5; ++i) {
+    lastAstroPlanet[i] = "";
+    lastAstroEvent[i] = "";
+  }
+  lastAstroFooter = "";
+  drawAstroLayout();
+  renderAstroDynamic();
+}
+
+static void switchToStatus() {
+  currentScreen = SCREEN_STATUS;
+  statusLayoutDrawn = false;
+  lastClockSecond = -1;
+  lastStatusHeader = "";
+  lastStatusUptime = "";
+  lastStatusWifi = "";
+  lastStatusMem = "";
+  lastStatusSys = "";
+  lastStatusStorage = "";
+  for (int i = 0; i < 5; ++i) lastStatusApi[i] = "";
+  lastStatusFooter = "";
+  lastStatusLine8 = "";
+  lastStatusLine9 = "";
+  lastStatusLine10 = "";
+  lastStatusFail = "";
+  drawStatusScreenFull();
+  renderStatusScreenPartial();
+}
+
+static void switchToReservatorios() {
+  currentScreen = SCREEN_RESERVATORIOS;
+  reservLayoutDrawn = false;
+  lastReservHeader = "";
+  lastReservHero = "";
+  for (int i = 0; i < 8; ++i) {
+    lastReservLine[i] = "";
+    lastReservLine2[i] = "";
+  }
+  lastReservFooter = "";
+  drawReservatoriosFull();
+  renderReservatoriosPartial();
+}
+
 // -------- touch --------
 static uint16_t touchReadRawChannel(uint8_t command) {
   digitalWrite(PIN_TOUCH_CS, LOW);
@@ -1661,6 +3380,10 @@ static void handleMenuTouch(int x, int y) {
   if (best >= 0 && bestD2 <= (long)70 * 70) {
     if (bestCard == 2) switchToFinanceHome();
     if (bestCard == 3) switchToWeather();
+    if (bestCard == 4) switchToSingreh();
+    if (bestCard == 5) switchToAstro();
+    if (bestCard == 6) switchToStatus();
+    if (bestCard == 7) switchToReservatorios();
     return;
   }
 }
@@ -1670,6 +3393,70 @@ static void handleWeatherTouch(int x, int y) {
     switchToMenu();
     return;
   }
+}
+
+static void handleAstroTouch(int x, int y) {
+  if (isNearTouchPoint(x, y, menuTouchX[0], menuTouchY[0], 36) ||
+      pointInRect(x, y, menuButtonRect())) {
+    switchToMenu();
+    return;
+  }
+}
+
+static void handleStatusTouch(int x, int y) {
+  if (isNearTouchPoint(x, y, menuTouchX[0], menuTouchY[0], 36) ||
+      pointInRect(x, y, menuButtonRect())) {
+    switchToMenu();
+    return;
+  }
+}
+
+static void handleReservTouch(int x, int y) {
+  if (isNearTouchPoint(x, y, menuTouchX[0], menuTouchY[0], 36) ||
+      pointInRect(x, y, menuButtonRect())) {
+    switchToMenu();
+    return;
+  }
+}
+
+static void handleSingrehTouch(int x, int y) {
+  if (singrehCalActive) {
+    if (singrehCalIndex < SINGREH_TOUCH_COUNT) {
+      singrehTouchX[singrehCalIndex] = x;
+      singrehTouchY[singrehCalIndex] = y;
+      singrehCalIndex++;
+      if (singrehCalIndex >= SINGREH_TOUCH_COUNT) {
+        singrehCalActive = false;
+        saveCalibrationToNvs();
+        lastSingrehFooter = "";
+      }
+    }
+    return;
+  }
+
+  bool hitMenu = pointInRect(x, y, singrehMenuHitRect()) ||
+                 isNearTouchPoint(x, y, singrehTouchX[0], singrehTouchY[0], 56);
+  if (hitMenu) {
+    switchToMenu();
+    return;
+  }
+
+  bool hitNext = isNearTouchPoint(x, y, singrehTouchX[1], singrehTouchY[1], 56) ||
+                 pointInRect(x, y, singrehNextButtonRect());
+  if (!hitNext) {
+    // fallback: qualquer toque fora de MENU avanca
+    hitNext = true;
+  }
+
+  gSingrehPreferredIndex = (gSingrehPreferredIndex + 1) % SINGREH_GO_STATION_COUNT;
+  gSingrehStrictSelect = true;
+  portENTER_CRITICAL(&gMux);
+  strncpy(gSingreh.lastError, "SINGREH: atualizando estacao...", sizeof(gSingreh.lastError) - 1);
+  gSingreh.lastError[sizeof(gSingreh.lastError) - 1] = '\0';
+  portEXIT_CRITICAL(&gMux);
+  lastSingrehFooter = "";
+  gSingrehForceRefresh = true;
+  renderSingrehDynamic();
 }
 
 static void handleTouchInput() {
@@ -1702,6 +3489,14 @@ static void handleTouchInput() {
       handleHomeTouch((int)touchStartX, (int)touchStartY);
     } else if (touchStartScreen == SCREEN_WEATHER) {
       handleWeatherTouch((int)touchStartX, (int)touchStartY);
+    } else if (touchStartScreen == SCREEN_SINGREH) {
+      handleSingrehTouch((int)touchStartX, (int)touchStartY);
+    } else if (touchStartScreen == SCREEN_ASTRO) {
+      handleAstroTouch((int)touchStartX, (int)touchStartY);
+    } else if (touchStartScreen == SCREEN_STATUS) {
+      handleStatusTouch((int)touchStartX, (int)touchStartY);
+    } else if (touchStartScreen == SCREEN_RESERVATORIOS) {
+      handleReservTouch((int)touchStartX, (int)touchStartY);
     } else if (touchStartScreen == SCREEN_CHART) {
       switchToFinanceHome();
     }
@@ -1750,9 +3545,24 @@ void setup() {
     menuTouchX[i] = -1;
     menuTouchY[i] = -1;
   }
+  for (int i = 0; i < SINGREH_TOUCH_COUNT; ++i) {
+    singrehTouchX[i] = -1;
+    singrehTouchY[i] = -1;
+  }
 
   bool loaded = loadCalibrationFromNvs();
   calibrationIndex = CHART_COUNT;  // calibracao de cards travada
+
+  prefs.begin("sys", false);
+  uint32_t bootCount = prefs.getUInt("boot_count", 0);
+  bootCount++;
+  prefs.putUInt("boot_count", bootCount);
+  prefs.end();
+
+  gSys.bootCount = bootCount;
+  strncpy(gSys.resetReason, resetReasonName(esp_reset_reason()), sizeof(gSys.resetReason) - 1);
+  gSys.resetReason[sizeof(gSys.resetReason) - 1] = '\0';
+  gSys.bootMs = millis();
 
   // Default/fallback UI calibration points if not loaded from NVS.
   if (menuTouchX[0] < 0 || menuTouchY[0] < 0) {
@@ -1766,6 +3576,16 @@ void setup() {
       menuTouchX[slot] = r.x + r.w / 2;
       menuTouchY[slot] = r.y + r.h / 2;
     }
+  }
+  if (singrehTouchX[0] < 0 || singrehTouchY[0] < 0) {
+    Rect r = menuButtonRect();
+    singrehTouchX[0] = r.x + r.w / 2;
+    singrehTouchY[0] = r.y + r.h / 2;
+  }
+  if (singrehTouchX[1] < 0 || singrehTouchY[1] < 0) {
+    Rect r = singrehNextButtonRect();
+    singrehTouchX[1] = r.x + r.w / 2;
+    singrehTouchY[1] = r.y + r.h / 2;
   }
 
   // Fallback dos toques dos ativos (caso NVS nao tenha calibracao valida).
@@ -1798,6 +3618,8 @@ void setup() {
   currentScreen = SCREEN_MENU;
   menuCalActive = false;
   menuCalIndex = MENU_TOUCH_COUNT;
+  singrehCalActive = false;
+  singrehCalIndex = SINGREH_TOUCH_COUNT;
   drawMenuScreen();
 
   xTaskCreatePinnedToCore(dataTask, "dataTask", 8192, nullptr, 1, &gDataTaskHandle, 0);
@@ -1817,6 +3639,23 @@ void loop() {
     renderWeatherDynamic();
     lastUiRenderMs = now;
   }
+  if (currentScreen == SCREEN_SINGREH && now - lastUiRenderMs >= 500) {
+    renderSingrehDynamic();
+    lastUiRenderMs = now;
+  }
+  if (currentScreen == SCREEN_ASTRO && now - lastUiRenderMs >= 1000) {
+    renderAstroDynamic();
+    lastUiRenderMs = now;
+  }
+  if (currentScreen == SCREEN_STATUS && now - lastUiRenderMs >= 1000) {
+    renderStatusScreenPartial();
+    lastUiRenderMs = now;
+  }
+  if (currentScreen == SCREEN_RESERVATORIOS && now - lastUiRenderMs >= 1000) {
+    renderReservatoriosPartial();
+    lastUiRenderMs = now;
+  }
 
   delay(10);
 }
+
