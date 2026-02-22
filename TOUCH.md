@@ -26,10 +26,10 @@ Usar constantes fixas (ex.: `rawXMin/rawXMax`) tende a funcionar “mais ou meno
 
 No código, os pontos principais são:
 
-- Leitura bruta/filtrada: `touchReadRaw(...)` (`src/main.cpp`)
-- Aplicação do mapeamento: `touchMapApply(...)` (`src/main.cpp`)
-- Assistente de calibração: `touchCalibrateWizard(...)` (`src/main.cpp`)
-- Tela de diagnóstico: `drawTouchTestScreen(...)` / `renderTouchTestDynamic(...)` (`src/main.cpp`)
+- Leitura bruta/filtrada: `dashboard::hal::TouchController::readRaw(...)` (`lib/dashboard/src/hal/TouchController.cpp`)
+- Aplicação do mapeamento: `dashboard::hal::TouchController::applyMap(...)` (`lib/dashboard/src/hal/TouchController.cpp`)
+- Assistente de calibração: `dashboard::ui::UiController::touchCalibrateWizard(...)` (`lib/dashboard/src/ui/UiController.cpp`)
+- Tela de diagnóstico: `dashboard::ui::UiController::drawTouchTestScreen(...)` / `renderTouchTestDynamic(...)` (`lib/dashboard/src/ui/UiController.cpp`)
 
 ## Como calibrar / recalibrar
 
